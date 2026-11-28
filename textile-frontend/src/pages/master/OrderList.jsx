@@ -2,7 +2,7 @@
 //
 // Orders hub.
 //
-//   - admin / system_admin : ONE page — "Order List".
+//   - admin / approver : ONE page — "Order List".
 //       * Status pills are replaced by a single dropdown:
 //           Pending Allocation | Partial Allocation | Fully Allocated |
 //           Approved | ERP Transfer | Sale Loss | Reject
@@ -14,22 +14,24 @@
 //           ☰  -> popover: View · Edit (+ Edit Allocation for ADMIN on PARTIAL orders only)
 //           🗑  delete
 //
-//   - end_user : My Orders / Customer Orders are separate sidebar links
-//       (?tab=customer). They use the SAME status dropdown as Admin (All Status,
+//   - maker : My Orders / Customer Orders are separate sidebar links
+//       (?tab=customer). They use the SAME status dropdown as Checker (All Status,
 //       Pending Allocation ... Reject), but only over the end user's own orders.
 //       Actions stay as the 3 buttons (view / edit / delete).
 //
-// Allocation stage of an order (admin / system_admin view), first match wins:
+// Allocation stage of an order (admin / approver view), first match wins:
 //   nothing allocated (or allocation rejected) -> Pending Allocation
 //   allocated < ordered                        -> Partial Allocation
 //   ERP SO created                             -> ERP Transfer
-//   System Admin approved                      -> Approved
+//   Approver approved                      -> Approved
 //   otherwise (submitted, awaiting approval)   -> Fully Allocated
 //
 // ── CHANGES IN THIS VERSION ──
 // 1. The summary cards now carry an icon + coloured top border, like the dashboard.
 // 2. "All Sub Types" always lists Blouse, Dhoti, Uniform Shirting and Uniform Suiting
 //    (cloth), even when no order exists yet for a sub type.
+// 3. "ERP Ref No" column (SALESORDERIBEAN.CODE) — shown only on the ERP Transfer
+//    filter, and never for the maker. Also searchable.
 import { useTheme } from "../../ThemeContext";
 import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
@@ -39,6 +41,7 @@ import Layout from "../../components/AppLayout";
 import { getG, statusColor } from "../../theme";
 import API from "../../services/api";
 import ExcelToolbar from "../../components/ExcelToolbar";
+import CustomerOrderReview from "./CustomerOrderReview";
 import { SALE_LOSS_PATH, REJECT_PATH, isSaleLossStatus, isRejectedStatus } from "../../utils/orderStatus";
 
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
@@ -47,7 +50,9 @@ const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 const BATCHES_PATH = "/master/batches";
 const PARTIAL_WINDOW_HOURS = 48;
 // Only ADMIN gets "Edit Allocation" — and only on PARTIAL allocation orders.
-const ALLOCATE_ROLES = ["admin"];
+const ALLOCATE_ROLES = ["checker"];
+// Roles that can see the "ERP Ref No" column (never the maker).
+const ERP_REF_ROLES = ["checker", "approver", "admin"];
 
 // Excel export/import columns — same order as the on-screen table
 // (minus S.No/Actions, which aren't meaningful in a spreadsheet).
@@ -62,12 +67,12 @@ const ORDER_EXCEL_COLUMNS = [
   { key: "deliveryDate", header: "Expected Delivery Date" },
   { key: "status", header: "Status" },
 ];
-// Admin / System Admin export the allocation stage instead of the raw order status.
+// Checker / Approver export the allocation stage instead of the raw order status.
 const ORDER_EXCEL_COLUMNS_ADMIN = ORDER_EXCEL_COLUMNS.map((c) =>
   c.key === "status" ? { key: "stageLabel", header: "Allocation Status" } : c
 );
 
-// Admin / System Admin allocation-stage dropdown (real filters).
+// Checker / Approver allocation-stage dropdown (real filters).
 const STAGE_META = {
   pending_allocation: { label: "Pending Allocation", color: "#D69426" },
   partial_allocation: { label: "Partial Allocation", color: "#C2571A" },
@@ -100,6 +105,17 @@ function displayStatus(status, preferRejected) {
 // Label-only override used across the app — "Meter" is stored as before,
 // only shown as "Mtr" (and Box as "Cases").
 const UOM_LABEL_OVERRIDES = { Meter: "Mtr", Box: "Cases" };
+const SplitQty = ({ total, a50, a100, split }) => (
+  <div style={{ lineHeight: 1.35, whiteSpace: "nowrap" }}>
+    <div style={{ fontWeight: 600 }}>{total}</div>
+    {split && (
+      <div style={{ fontSize: 12, fontWeight: 700, color: "#1D6FE8", whiteSpace: "nowrap" }}>
+        <div>50 Pcs: {a50 || 0}</div>
+        <div>100 Pcs: {a100 || 0}</div>
+      </div>
+    )}
+  </div>
+);
 function uomLabel(value) {
   return UOM_LABEL_OVERRIDES[value] || value;
 }
@@ -220,6 +236,18 @@ function ActionMenu({ themeG, title, items }) {
   );
 }
 
+// Maker: on the "Customer Orders" tab, customer orders waiting for the maker's review sit above the normal list.
+function MakerOrdersTab({ themeG, navigate, placementFilter }) {
+  const [reloadKey, setReloadKey] = useState(0);
+  return (
+    <>
+      {placementFilter === "customer" && <CustomerOrderReview onApproved={() => setReloadKey((k) => k + 1)} />}
+      <OrderListTab key={reloadKey} themeG={themeG} navigate={navigate} placementFilter={placementFilter} preferRejectedLabel />
+    </>
+  );
+}
+
+
 export default function OrderList() {
   const { isDark } = useTheme();
   const themeG = getG(isDark);
@@ -228,7 +256,7 @@ export default function OrderList() {
   const [searchParams] = useSearchParams();
 
   const role = localStorage.getItem("role") || "";
-  const isEndUser = role === "end_user";
+  const isEndUser = role === "maker";
   const notice = location.state?.notice || "";
 
   const noticeBox = notice && (
@@ -237,7 +265,7 @@ export default function OrderList() {
     </div>
   );
 
-  // ── end_user: no in-page toggle ──
+  // ── maker: no in-page toggle ──
   // My Orders      -> /master/orders            (placed by this FO)
   // Customer Orders -> /master/orders?tab=customer (placed by their customers)
   if (isEndUser) {
@@ -247,17 +275,12 @@ export default function OrderList() {
     return (
       <Layout pageTitle={pageTitle}>
         {noticeBox}
-        <OrderListTab
-          themeG={themeG}
-          navigate={navigate}
-          placementFilter={placementFilter}
-          preferRejectedLabel
-        />
+        <MakerOrdersTab themeG={themeG} navigate={navigate} placementFilter={placementFilter} />
       </Layout>
     );
   }
 
-  // ── admin / system_admin: a single "Order List" page ──
+  // ── admin / approver: a single "Order List" page ──
   return (
     <Layout pageTitle="Order List">
       {noticeBox}
@@ -304,20 +327,23 @@ function computeStage(members) {
   };
 
   let ordered = 0, allocated = 0, allApproved = true, allErp = true, earliest = null;
-  let mtrTotal = 0, singleMeters = "";
+  let mtrTotal = 0, singleMeters = "", alloc50 = 0, alloc100 = 0;
 
   members.forEach((m) => {
     const a = m.alloc;
     ordered += a ? (parseFloat(a.orderedQty) || 0) : (parseFloat(m.qty) || 0);
 
-    // A rejected allocation goes back to Admin, so it counts as NOT allocated.
+    // A rejected allocation goes back to Checker, so it counts as NOT allocated.
     const usable = a && a.status !== "rejected";
     const saved = usable ? (parseFloat(a.allocatedQty) || 0) : 0;
     allocated += saved;
 
     if (saved > 0) {
-      mtrTotal += saved * mtrNum(a.meters);
-      if (members.length === 1) singleMeters = a.meters || "";
+      // Real total Mtr (Σ cases × Mtr, 50/100 aware), same figure as Marketing Review.
+      const lineMtr = Number(a.totalMtr) > 0 ? Number(a.totalMtr) : saved * mtrNum(a.meters);
+      mtrTotal += lineMtr;
+      alloc50 += Number(a.alloc50) || 0;
+      alloc100 += Number(a.alloc100) || 0;
     }
 
     if (!(usable && saved > 0 && a.status === "approved")) allApproved = false;
@@ -338,24 +364,28 @@ function computeStage(members) {
   else if (allApproved) stage = "approved";
   else stage = "fully_allocated";
 
+  // ERP Ref No(s) of this order / cart group (one cart = one ERP header = one code).
+  const erpRefs = [...new Set(members.map((m) => m.alloc?.erpRefNo).filter(Boolean))];
+
   return {
     stage,
     stageLabel: STAGE_META[stage]?.label || stage,
+    erpRefNo: erpRefs.join(", "),
     partial,
     expired,
     balance: Math.max(0, ordered - allocated),
     // Shown in the table only once something is really allocated
     hasAllocation: allocated > 0,
     allocatedQtyTotal: allocated,
-    allocatedMtrText: allocated > 0
-      ? (members.length === 1 ? singleMeters : (mtrTotal > 0 ? `${Math.round(mtrTotal * 100) / 100}` : ""))
-      : "",
+    allocatedMtrText: allocated > 0 && mtrTotal > 0 ? `${Math.round(mtrTotal * 100) / 100}` : "",
+    allocated50: alloc50,
+    allocated100: alloc100,
   };
 }
 
 // placementFilter: "all" | "mine" | "customer"
 // (end users use the same stage dropdown as admins)
-// adminMode: admin / system_admin layout (stage dropdown + popover actions)
+// adminMode: admin / approver layout (stage dropdown + popover actions)
 function OrderListTab({
   themeG,
   navigate,
@@ -367,11 +397,12 @@ function OrderListTab({
   const role = localStorage.getItem("role") || "";
   const user = JSON.parse(localStorage.getItem("user") || "{}");
   const currentUserId = user.Id ?? user.id ?? user.ID ?? user.userId ?? null;
-  const isEndUser = role === "end_user";
+  const isEndUser = role === "maker";
   const canAllocate = ALLOCATE_ROLES.includes(role);
-  // Admin / System Admin AND End User all get the allocation-stage dropdown.
+  const readOnly = role === "admin"; // Admin: view-only Order List
+  // Checker / Approver AND Maker all get the allocation-stage dropdown.
   // (adminMode still controls the admin-only action menu and board data.)
-  const stageMode = adminMode || role === "end_user";
+  const stageMode = adminMode || role === "maker";
 
   const [filterStatus, setFilterStatus] = useState("All");
   const [uomFilter, setUomFilter] = useState("All");
@@ -385,17 +416,20 @@ function OrderListTab({
   const [error, setError] = useState("");
   const [deletingId, setDeletingId] = useState(null);
 
+  // "ERP Ref No" column: only on the ERP Transfer filter, never for maker.
+  const showErpRef = ERP_REF_ROLES.includes(role) && filterStatus === "erp_transfer";
+
   const load = async () => {
     try {
       const params = {};
-      if (role === "end_user") { params.scope = "own"; params.with_allocation = 1; }
-      else if (role === "admin") params.scope = "own_and_team";
+      if (role === "maker") { params.scope = "own"; params.with_allocation = 1; }
+      else if (role === "checker") params.scope = "own_and_team";
 
       const [ordRes, custRes, prodRes, usersRes, boardRes] = await Promise.all([
         API.get("/orders", { params }),
         API.get("/customers"),
         API.get("/products"),
-        API.get("/users", { params: { roles: "admin,system_admin,end_user" } }).catch(() => ({ data: [] })),
+        API.get("/users", { params: { roles: "checker,approver,maker" } }).catch(() => ({ data: [] })),
         // Real allocation / approval / ERP data, same source as Marketing Review.
         adminMode
           ? API.get("/allocations/board").catch(() => ({ data: { products: [] } }))
@@ -448,17 +482,24 @@ function OrderListTab({
           customerDistrict: custObj?.District || null,
           customerState: custObj?.State || null,
           followPerson: followName,
+          // The Maker who placed this order (shown in "Following Person").
+          orderedByName: (o.creator && String(o.creator.role || "").toLowerCase() === "maker")
+            ? (o.creator.name || o.creator.Name || null)
+            : null,
           category: o.Category,
           subType: o.SubType || "—",
           uom,
           productName,
           qty: o.Quantity,
+          qty50: Number(o.OrderDetails?.Qty50) || 0,
+          qty100: Number(o.OrderDetails?.Qty100) || 0,
+          isSplit: o.OrderDetails?.Qty50 != null || o.OrderDetails?.Qty100 != null,
           date: o.CreatedAt ? o.CreatedAt.substring(0, 10) : "",
           status: o.Status,
           deliveryDate: o.DeliveryDate ? o.DeliveryDate.substring(0, 10) : null,
           groupRef: o.OrderDetails?.GroupRef ?? o.OrderDetails?.CartRef ?? null,
           placement: detectPlacement(o, currentUserId),
-          // Admin: real board entry. End User: the per-order summary the
+          // Checker: real board entry. Maker: the per-order summary the
           // orders API sends back (they can't read the staff-only board).
           alloc: adminMode
             ? (allocByOrderId[o.Id] || null)
@@ -515,6 +556,10 @@ function OrderListTab({
         memberIds: members.map((m) => m.dbId),
         members,
         qty: members.reduce((s, m) => s + (parseFloat(m.qty) || 0), 0),
+        qty50: members.reduce((s, m) => s + (m.qty50 || 0), 0),
+        qty100: members.reduce((s, m) => s + (m.qty100 || 0), 0),
+        isSplit: members.some((m) => m.isSplit),
+        orderedByName: first.orderedByName,
         ...(stageMode ? computeStage(members) : {}),
       };
     });
@@ -534,7 +579,7 @@ function OrderListTab({
   const filtered = displayOrders.filter((o) => {
     const matchTab = o.category === tab;
     // Sale Loss / Rejected orders live on their own pages — keep them out of
-    // the admin / system_admin Order List.
+    // the admin / approver Order List.
     const matchOpen = !stageMode || !(isSaleLossStatus(o.status) || isRejectedStatus(o.status));
     const matchStatus = stageMode
       ? (filterStatus === "All" || o.stage === filterStatus)
@@ -544,59 +589,19 @@ function OrderListTab({
     const matchSearch = o.id.toLowerCase().includes(search.toLowerCase())
       || o.customer.toLowerCase().includes(search.toLowerCase())
       || o.followPerson.toLowerCase().includes(search.toLowerCase())
-      || (o.productName || "").toLowerCase().includes(search.toLowerCase());
+      || (o.productName || "").toLowerCase().includes(search.toLowerCase())
+      || (o.erpRefNo || "").toLowerCase().includes(search.toLowerCase());
     const matchPlacement =
       placementFilter === "all" ? true :
         !placementFieldAvailable ? false :
           placementFilter === "mine" ? o.placement === "mine" :
-            placementFilter === "customer" ? (
-              o.placement === "customer" &&
-              (() => {
-                // End-user Customer Orders: match the customer's district and state
-                // to the end-user's own district(s) / state(s) so they see local customers (e.g. Chennai).
-                if (!isEndUser) return true;
-
-                const rawDist = user.district || user.District
-                  || (() => { try { return JSON.parse(localStorage.getItem("District") || "null"); } catch { return null; } })();
-                const rawState = user.state || user.State
-                  || (() => { try { return JSON.parse(localStorage.getItem("State") || "null"); } catch { return null; } })();
-
-                let endUserDists = [];
-                try { endUserDists = Array.isArray(rawDist) ? rawDist : (rawDist ? JSON.parse(rawDist) : []); }
-                catch { endUserDists = typeof rawDist === "string" ? [rawDist] : []; }
-                if (typeof rawDist === "string" && !endUserDists.length && rawDist.trim()) endUserDists = [rawDist.trim()];
-
-                let endUserStates = [];
-                try { endUserStates = Array.isArray(rawState) ? rawState : (rawState ? JSON.parse(rawState) : []); }
-                catch { endUserStates = typeof rawState === "string" ? [rawState] : []; }
-                if (typeof rawState === "string" && !endUserStates.length && rawState.trim()) endUserStates = [rawState.trim()];
-
-                // If end user has no assigned district or state, show all
-                if (!endUserDists.length && !endUserStates.length) return true;
-
-                const custRecord = customers.find((c) => c.Id === o.customerId) ||
-                  customers.find((c) => c.Name === o.customer);
-                const custDist = String(o.customerDistrict || custRecord?.District || "").toLowerCase().trim();
-                const custState = String(o.customerState || custRecord?.State || "").toLowerCase().trim();
-
-                const distMatch = endUserDists.some((d) => {
-                  const s = String(d).toLowerCase().trim();
-                  return s && (s === custDist || s === custState);
-                });
-
-                const stateMatch = endUserStates.some((st) => {
-                  const s = String(st).toLowerCase().trim();
-                  return s && (s === custState || s === custDist);
-                });
-
-                return distMatch || stateMatch;
-              })()
-            ) :
+            placementFilter === "customer" ? o.placement === "customer" :
               true;
     return matchTab && matchOpen && matchStatus && matchUom && matchSubType && matchSearch && matchPlacement;
   });
 
   const handleDelete = async (o) => {
+    if (readOnly) return;
     const ids = o.isGroup ? o.memberIds : [o.dbId];
     const label = o.isGroup ? `order ${o.id} (${ids.length} products)` : `order ${o.id}`;
     if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return;
@@ -666,7 +671,14 @@ function OrderListTab({
   const selectStyle = { padding: "8px 13px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 12.5, fontFamily: FONT, background: themeG.card, color: themeG.textMain, outline: "none" };
 
   // Summary cards — icon + coloured top border, same look as the dashboard cards.
-  const statCards = preferRejectedLabel
+  // Admin (view-only) gets stage-based counts instead of Delivered.
+  const adminCards = [
+    { label: "Total Orders", value: filtered.length, color: themeG.accent, icon: Package },
+    { label: "Pending", value: filtered.filter((o) => o.stage === "pending_allocation").length, color: STAGE_META.pending_allocation.color, icon: Hourglass },
+    { label: "Partial Allocation", value: filtered.filter((o) => o.stage === "partial_allocation").length, color: STAGE_META.partial_allocation.color, icon: ClipboardCheck },
+    { label: "ERP Transfer", value: filtered.filter((o) => o.stage === "erp_transfer").length, color: STAGE_META.erp_transfer.color, icon: PackageCheck },
+  ];
+  const statCards = readOnly ? adminCards : preferRejectedLabel
     ? [
       { label: "Total Orders", value: filtered.length, color: themeG.accent, icon: Package },
       { label: "Pending Allocation", value: filtered.filter((o) => o.stage === "pending_allocation").length, color: STAGE_META.pending_allocation.color, icon: Hourglass },
@@ -687,7 +699,7 @@ function OrderListTab({
         </div>
       )}
 
-      {placementFilter !== "all" && !placementFieldAvailable && (
+      {placementFilter !== "all" && orders.length > 0 && !placementFieldAvailable && (
         <div style={{ marginBottom: 16, background: "rgba(214,148,38,0.10)", border: "1px solid rgba(214,148,38,0.28)", borderRadius: 10, padding: "10px 14px", fontSize: 12.5, color: "#8A5A0E", fontFamily: FONT }}>
           {placementFilter === "mine"
             ? "\"My Orders\" can't be separated from customer-placed orders yet."
@@ -709,8 +721,8 @@ function OrderListTab({
           {STAGE_OPTIONS.map((st) => (
             <option key={st.value} value={st.value}>{st.label}</option>
           ))}
-          <option value={NAV_OPTION_SALE_LOSS}>Sale Loss</option>
-          <option value={NAV_OPTION_REJECT}>Reject</option>
+          {!readOnly && <option value={NAV_OPTION_SALE_LOSS}>Sale Loss</option>}
+          {!readOnly && <option value={NAV_OPTION_REJECT}>Reject</option>}
         </select>
 
         <select value={uomFilter} onChange={(e) => setUomFilter(e.target.value)} style={selectStyle}>
@@ -734,6 +746,7 @@ function OrderListTab({
             columns={stageMode ? ORDER_EXCEL_COLUMNS_ADMIN : ORDER_EXCEL_COLUMNS}
             filename={`orders-${tab}${excelFilenameSuffix}`}
             onImportRows={handleImportRows}
+            hideUpload={readOnly}
           />
         </div>
       </div>
@@ -755,10 +768,10 @@ function OrderListTab({
         {/* Inline scroll — caps the body at roughly 10 rows before it
             scrolls internally, header stays pinned via position: sticky. */}
         <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: 520 }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1180 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: showErpRef ? 1300 : 1180 }}>
             <thead>
               <tr style={{ borderBottom: `1px solid ${themeG.border}` }}>
-                {["S.No", "Enquiry No", "Date", "Customer Name", "Sub Type", "UOM", "Qty", "Allocated Qty", "Allocated Mtr", "Following Person", "Delivery Date", "Status", "Actions"].map((h) => (
+                {["S.No", "Enquiry No", "Date", "Customer Name", "Sub Type", "UOM", "Qty", "Allocated Qty", "Allocated Mtr", "Following Person", "Delivery Date", ...(showErpRef ? ["ERP Ref No"] : []), "Status", "Actions"].map((h) => (
                   <th key={h} style={{ textAlign: "center", fontSize: 11, padding: "10px 13px", textTransform: "uppercase", letterSpacing: "0.07em", fontWeight: 600, color: "#FFFFFF", background: "#1F3A63", fontFamily: FONT, whiteSpace: "nowrap", position: "sticky", top: 0, zIndex: 1 }}>
                     {h === "Status" && stageMode ? "Allocation Status" : h}
                   </th>
@@ -768,7 +781,7 @@ function OrderListTab({
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={13} style={{ textAlign: "center", padding: 40, color: themeG.textSub, fontSize: 14, fontFamily: FONT }}>
+                  <td colSpan={showErpRef ? 14 : 13} style={{ textAlign: "center", padding: 40, color: themeG.textSub, fontSize: 14, fontFamily: FONT }}>
                     {placementFilter === "customer"
                       ? "No customer-placed enquiries yet. Orders you submit for a customer appear under My Orders."
                       : placementFilter === "mine"
@@ -808,22 +821,36 @@ function OrderListTab({
                     <td style={{ padding: "12px 13px", fontSize: 14, color: themeG.textMain, fontWeight: 500, fontFamily: FONT, textAlign: "center" }}>{o.customer}</td>
                     <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>{o.subType}</td>
                     <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>{uomLabel(o.uom)}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>{o.qty}</td>
+                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}><SplitQty total={o.qty} a50={o.qty50} a100={o.qty100} split={o.isSplit} /></td>
                     <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>
-                      {o.hasAllocation ? o.allocatedQtyTotal : "—"}
+                      {o.hasAllocation
+                        ? <SplitQty total={o.allocatedQtyTotal} a50={o.allocated50} a100={o.allocated100} split={o.isSplit} />
+                        : "—"}
                     </td>
                     <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>
                       {o.hasAllocation && o.allocatedMtrText ? o.allocatedMtrText : "—"}
                     </td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textSub, fontFamily: FONT, textAlign: "center" }}>{o.followPerson}</td>
+                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textSub, fontFamily: FONT, textAlign: "center" }}>{o.orderedByName || o.followPerson}</td>
                     <td style={{ padding: "12px 13px", fontSize: 12, fontFamily: FONT, whiteSpace: "nowrap", textAlign: "center" }}>
                       {o.deliveryDate || "—"}
                     </td>
+                    {showErpRef && (
+                      <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.accent, fontWeight: 700, fontFamily: FONT, whiteSpace: "nowrap", textAlign: "center" }}>
+                        {o.erpRefNo || "—"}
+                      </td>
+                    )}
                     <td style={{ padding: "12px 13px", textAlign: "center" }}>
                       {stageMode ? <StageBadge stage={o.stage} /> : <Badge text={statusLabel} colorFn={statusColor} />}
                     </td>
                     <td style={{ padding: "12px 13px", whiteSpace: "nowrap", textAlign: "center" }}>
-                      {adminMode ? (
+                      {readOnly ? (
+                        <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
+                          <button type="button" aria-label="View order" title="View" style={iconBtnStyle(themeG.accent)}
+                            onClick={() => navigate(`/master/orders/add?editId=${o.dbId}&mode=view`)}>
+                            <Eye size={15} />
+                          </button>
+                        </div>
+                      ) : adminMode ? (
                         <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
                           <ActionMenu themeG={themeG} title={o.id} items={menuItems} />
                           <button type="button" aria-label="Delete order" style={iconBtnStyle("#B23A3A")} disabled={deletingId === o.dbId} onClick={() => handleDelete(o)}>

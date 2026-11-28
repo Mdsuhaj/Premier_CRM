@@ -18,7 +18,7 @@
                         <td style="padding:32px;">
                             <h2 style="margin:0 0 8px 0; color:#111827;">Allocation Submitted for Review</h2>
                             <p style="color:#374151; font-size:14px; line-height:1.5;">
-                                Admin has allocated stock for <strong>{{ $productName }}</strong> and submitted it for your approval on the Marketing Review page.
+                                Checker has allocated stock for <strong>{{ $productName }}</strong> and submitted it for your approval on the Marketing Review page.
                             </p>
 
                             <table role="presentation" width="100%" cellpadding="8" cellspacing="0" style="margin:20px 0; border:1px solid #e5e7eb; border-radius:6px; font-size:14px; color:#111827;">

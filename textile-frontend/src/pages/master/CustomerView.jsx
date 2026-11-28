@@ -247,7 +247,7 @@ export default function CustomerView() {
             </>
           ) : (
             <>
-              <ReadRow label="Code" value={customer.Code} />
+              <ReadRow label="Code" value={customer.ErpCode || customer.Code} />
               <ReadRow label="Name" value={customer.Name} />
               <ReadRow label="Phone" value={customer.Phone} />
               <ReadRow label="Email" value={customer.Email} />

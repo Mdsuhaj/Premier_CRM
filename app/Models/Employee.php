@@ -21,7 +21,7 @@ class Employee extends Model
 
     protected $casts = [
         'JoinedAt' => 'date',
-        // District/Taluk now support multiple areas per admin/end_user —
+        // District/Taluk now support multiple areas per admin/maker —
         // stored as a JSON array in the DB, always handled as a PHP array.
         'District' => 'array',
         'Taluk'    => 'array',

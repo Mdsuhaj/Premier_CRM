@@ -46,7 +46,15 @@ export default function CustomerLayout({ children, pageTitle }) {
         {/* ── Sidebar (customer-scoped) ── */}
         <div style={{ ...S.sidebar, width: sidebarOpen ? S.sidebar.width : 0, minWidth: sidebarOpen ? S.sidebar.width : 0, padding: sidebarOpen ? S.sidebar.padding : "20px 0px", overflow: sidebarOpen ? "auto" : "hidden", transition: "width 0.25s ease, min-width 0.25s ease, padding 0.25s ease" }}>
           <div style={S.logoWrap}>
-            <span style={S.logoText}>Premier CRM</span>
+            <img
+              src={`${import.meta.env.BASE_URL}premier-logo.png`}
+              alt="Premier"
+              style={{
+                width: "100%", maxWidth: 180, height: "auto",
+                background: "#ffffff", borderRadius: 10,
+                padding: "6px 10px", boxSizing: "border-box",
+              }}
+            />
           </div>
 
           <div style={S.welcomeBadge}>
@@ -102,7 +110,7 @@ export default function CustomerLayout({ children, pageTitle }) {
             <Link to="/customer/complaints" style={{ textDecoration: "none" }}>
               <div style={{ ...S.navItem, ...(isRaiseComplaint ? S.navItemActive : {}) }}>
                 <span style={S.navIcon}><ChartIcon /></span>
-                <span>Complaint Raise</span>
+                <span>Report an Issue</span>
               </div>
             </Link>
           </nav>

@@ -32,6 +32,7 @@ class Order extends Model
         'CreatedBy',
         'ApprovedBy',
         'OrderDetails',
+        'AreaCode',
         // Order Enquiry workflow (assign -> approve -> convert to order)
         'AssignedTo',
         'AssignedAt',

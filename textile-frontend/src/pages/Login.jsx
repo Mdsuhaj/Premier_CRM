@@ -1,33 +1,23 @@
 import { useState, useEffect } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+// import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import API from "../services/api";
-import logo from '/premier-icon.png';
+import logo from '/premier_icon.png';
 import bgImage from '/blue_background.png';
 
-// Staff roles selectable from the login dropdown. Customer login is kept
-// completely separate (a single "Shop Name" field) since a customer
-// account can never collide with a staff role.
-const STAFF_ROLES = [
-  { value: "end_user",    label: "End User" },
-  { value: "admin",       label: "Admin" },
-  { value: "system_admin",label: "System Admin" },
-  { value: "super_admin", label: "Super Admin" },
-];
 
 const ROLE_HOME = {
-  super_admin:  "/dashboard",
-  system_admin: "/dashboard",
-  admin:        "/dashboard",
-  end_user:     "/end-user/dashboard",
+  admin:  "/dashboard",
+  approver: "/dashboard",
+  checker:        "/dashboard",
+  maker:     "/end-user/dashboard",
   customer:     "/customer/dashboard",
 };
 
 export default function Login() {
-  const [searchParams] = useSearchParams();
-  const [mode, setMode] = useState(searchParams.get("mode") === "staff" ? "staff" : "customer");
-  const [selectedRole, setSelectedRole] = useState(
-    STAFF_ROLES.some((r) => r.value === searchParams.get("role")) ? searchParams.get("role") : STAFF_ROLES[0].value
-  );
+  // const [searchParams] = useSearchParams();
+  // const [mode, setMode] = useState(searchParams.get("mode") === "staff" ? "staff" : "customer");
+
 
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword]     = useState("");
@@ -36,13 +26,13 @@ export default function Login() {
   const [loading, setLoading]       = useState(false);
   const navigate = useNavigate();
 
-  const switchMode = (next) => {
-    setMode(next);
-    setError("");
-    setIdentifier("");
-    setPassword("");
-    setShowPassword(false);
-  };
+  // const switchMode = (next) => {
+  //   setMode(next);
+  //   setError("");
+  //   setIdentifier("");
+  //   setPassword("");
+  //   setShowPassword(false);
+  // };
 
   const handleLogin = async () => {
     setError("");
@@ -52,30 +42,18 @@ export default function Login() {
       const res = await API.post("/login", { identifier, password });
       const { token, role } = res.data;
 
-      // The role actually comes back from the server (each account has
-      // exactly one role) — the dropdown/tab is the person's own
-      // declaration of who they are, so if it doesn't match the account
-      // that just authenticated, stop them here rather than silently
-      // dropping them into a portal they didn't mean to open.
-      const expectedRole = mode === "customer" ? "customer" : selectedRole;
-      if (role !== expectedRole) {
-        setError(`This login belongs to a different role (${roleLabel(role)}). Please select "${roleLabel(expectedRole)}" and try again, or switch tabs.`);
-        setLoading(false);
-        return;
-      }
-
       localStorage.setItem("token", token);
       localStorage.setItem("role", role);
       localStorage.setItem("user", JSON.stringify(res.data.user));
       // The account's own assigned District/Taluk (used to lock down which
-      // customers an end_user/admin can view or create) lives on the User
-      // row itself and comes back inside res.data.user — cache it under
-      // its own keys too since several screens (EndUserLayout's area
-      // badge, Add Customer's area lock, Quick Add) read it directly from
-      // localStorage rather than re-parsing "user" every time.
+      // customers a maker/admin can view or create) comes back inside
+      // res.data.user — cache it under its own keys too since several
+      // screens read it directly from localStorage.
       if (res.data.user?.Taluk)    localStorage.setItem("Taluk", JSON.stringify(res.data.user.Taluk));
       if (res.data.user?.District) localStorage.setItem("District", JSON.stringify(res.data.user.District));
 
+      // No role dropdown: the server tells us who this is, and we send
+      // them to their own page.
       navigate(ROLE_HOME[role] || "/dashboard");
     } catch (err) {
       setError(err.response?.data?.message || "Login failed. Please try again.");
@@ -96,7 +74,7 @@ export default function Login() {
           <img src={logo} alt="Premier Mills" style={styles.logo} />
         </div>
 
-        {/* ── Customer / Staff mode switch ── */}
+        {/* ── Customer / Staff mode switch ──
         <div style={styles.modeSwitch}>
           <button
             type="button"
@@ -112,23 +90,8 @@ export default function Login() {
           >
             Staff Login
           </button>
-        </div>
-
-        {/* ── Role dropdown, staff mode only ── */}
-        {mode === "staff" && (
-          <div style={styles.inputWrap}>
-            <select
-              value={selectedRole}
-              onChange={(e) => setSelectedRole(e.target.value)}
-              style={styles.select}
-            >
-              {STAFF_ROLES.map((r) => (
-                <option key={r.value} value={r.value}>{r.label}</option>
-              ))}
-            </select>
-            <span style={styles.inputIcon}><ChevronIcon /></span>
-          </div>
-        )}
+        </div> */}
+        
 
         {error && (
           <div style={styles.errorBox}>
@@ -140,7 +103,8 @@ export default function Login() {
         <div style={styles.inputWrap}>
           <input
             type="text"
-            placeholder={mode === "customer" ? "Shop Name" : "Username / Email / Phone"}
+            // placeholder={mode === "customer" ? "Shop Name" : "Username / Email / Phone"}
+            placeholder="Username / Email / Phone / Shop Name"
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -180,17 +144,17 @@ export default function Login() {
           {loading ? "Signing in…" : "Login"}
         </button>
 
-        <p style={styles.footerText}>Premier Mills Group · Premier CRM</p>
+        {/* <p style={styles.footerText}>Premier Mills Group · Premier CRM</p> */}
       </div>
     </div>
   );
 }
 
-function roleLabel(role) {
-  if (role === "customer") return "Customer";
-  const found = STAFF_ROLES.find((r) => r.value === role);
-  return found ? found.label : role;
-}
+// function roleLabel(role) {
+//   if (role === "customer") return "Customer";
+//   const found = STAFF_ROLES.find((r) => r.value === role);
+//   return found ? found.label : role;
+// }
 
 function UserIcon() {
   return (

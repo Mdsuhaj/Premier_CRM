@@ -13,10 +13,10 @@ class EmployeeController extends Controller
      * GET /api/employees
      *
      * Scoping rules:
-     *   - super_admin / system_admin → see everyone (no scoping)
-     *   - admin → sees only End Users whose District matches their own
+     *   - admin / approver → see everyone (no scoping)
+     *   - admin → sees only Makers whose District matches their own
      *     District (i.e. the Madurai admin only ever sees Madurai end users)
-     *   - end_user → not expected to call this, but scoped to self if they do
+     *   - maker → not expected to call this, but scoped to self if they do
      */
     public function index(Request $request)
     {
@@ -44,16 +44,16 @@ class EmployeeController extends Controller
             });
         }
 
-        // District-level scoping for Admin role: only see end_users whose
-        // District overlaps with one (or more) of the Admin's own assigned
-        // Districts. Admins now can be assigned multiple Districts, so this
+        // District-level scoping for Checker role: only see makers whose
+        // District overlaps with one (or more) of the Checker's own assigned
+        // Districts. Checkers now can be assigned multiple Districts, so this
         // is a "do these two area lists share anything" check, not a
         // simple equality check.
-        if ($caller && $caller->role === 'admin') {
+        if ($caller && $caller->role === 'checker') {
             $callerEmployee = Employee::where('UserId', $caller->id)->first();
             $callerDistricts = $this->asArray($callerEmployee->District ?? $caller->District ?? null);
 
-            $query->where('Role', 'end_user');
+            $query->where('Role', 'maker');
             if (!empty($callerDistricts)) {
                 $query->where(function ($q) use ($callerDistricts) {
                     foreach ($callerDistricts as $d) {
@@ -101,12 +101,12 @@ class EmployeeController extends Controller
      * POST /api/employees
      *
      * Designation rules:
-     *   - System Admin can create BOTH Admins and End Users directly.
-     *       · Admin       → District only (never Taluk — Taluk is always
+     *   - Approver can create BOTH Checkers and Makers directly.
+     *       · Checker       → District only (never Taluk — Taluk is always
      *                        forced empty for admin-role records).
-     *       · End User     → both District and Taluk may be supplied.
-     *   - Admin can only create End Users, and the new end_user's District
-     *     is force-set to the Admin's own District (an admin cannot place
+     *       · Maker     → both District and Taluk may be supplied.
+     *   - Checker can only create Makers, and the new maker's District
+     *     is force-set to the Checker's own District (an admin cannot place
      *     an end user outside their own district). Taluk is assigned later
      *     via the approval flow (or supplied here, still validated against
      *     the admin's own districts).
@@ -115,7 +115,7 @@ class EmployeeController extends Controller
     {
         $validated = $request->validate([
             'Name'         => 'required|string|max:255',
-            'Designation'  => 'required|in:admin,end_user',
+            'Designation'  => 'required|in:checker,maker',
             // District/Taluk now accept multiple areas. Accept either a
             // JSON array body (['Madurai','Theni']) or a single string for
             // backward compatibility with older clients.
@@ -130,48 +130,48 @@ class EmployeeController extends Controller
         ]);
 
         $caller     = $request->user();
-        $callerRole = $caller->role ?? 'system_admin';
+        $callerRole = $caller->role ?? 'approver';
         $newRole    = $validated['Designation'];
 
-        // Admin can only add end_users, and only within their own district(s)
-        if ($callerRole === 'admin' && $newRole !== 'end_user') {
-            return response()->json(['message' => 'Admins can only add End User accounts.'], 403);
+        // Checker can only add makers, and only within their own district(s)
+        if ($callerRole === 'checker' && $newRole !== 'maker') {
+            return response()->json(['message' => 'Checkers can only add Maker accounts.'], 403);
         }
 
         $district = $this->asArray($validated['District'] ?? null);
         $taluk    = $this->asArray($validated['Taluk'] ?? null);
 
-        // Admins never carry a Taluk of their own — only System Admin
+        // Checkers never carry a Taluk of their own — only Approver
         // assigns them a District (or several). Taluk only ever applies
-        // to end_users.
-        if ($newRole === 'admin') {
+        // to makers.
+        if ($newRole === 'checker') {
             $taluk = [];
         }
 
-        if ($callerRole === 'admin') {
+        if ($callerRole === 'checker') {
             $callerEmployee  = Employee::where('UserId', $caller->id)->first();
             $callerDistricts = $this->asArray($callerEmployee->District ?? $caller->District ?? null);
 
-            // If the admin specified a district for the new end_user, it
+            // If the admin specified a district for the new maker, it
             // must be one of the admin's own districts. Otherwise default
             // to all of the admin's districts.
             if (!empty($district)) {
                 $district = array_values(array_intersect($district, $callerDistricts));
                 if (empty($district)) {
-                    return response()->json(['message' => 'You can only assign End Users within your own District(s).'], 403);
+                    return response()->json(['message' => 'You can only assign Makers within your own District(s).'], 403);
                 }
             } else {
                 $district = $callerDistricts;
             }
         }
 
-        $designationLabel = $newRole === 'admin' ? 'Admin' : 'End User';
+        $designationLabel = $newRole === 'checker' ? 'Checker' : 'Maker';
         $assignedAreaLabel = $validated['AssignedArea']
             ?? (!empty($taluk) ? implode(', ', $taluk) : (!empty($district) ? implode(', ', $district) : null));
 
         // Every new account starts pending until the right approver acts:
-        //   - new Admins        → approved by System Admin (assigns District(s))
-        //   - new End Users     → approved by Admin (assigns Taluk(s)), scoped
+        //   - new Checkers        → approved by Approver (assigns District(s))
+        //   - new Makers     → approved by Checker (assigns Taluk(s)), scoped
         //     to the admin who owns that district
         $user = User::create([
             'name'         => $validated['Name'],
@@ -213,16 +213,16 @@ class EmployeeController extends Controller
         $caller     = $request->user();
         $callerRole = $caller->role ?? null;
 
-        // An admin may only edit end_users whose District(s) overlap with
+        // An admin may only edit makers whose District(s) overlap with
         // the admin's own assigned District(s)
-        if ($callerRole === 'admin') {
+        if ($callerRole === 'checker') {
             $callerEmployee  = Employee::where('UserId', $caller->id)->first();
             $callerDistricts = $this->asArray($callerEmployee->District ?? $caller->District ?? null);
             $empDistricts    = $this->asArray($employee->District);
 
             $overlaps = !empty(array_intersect($callerDistricts, $empDistricts));
-            if ($employee->Role !== 'end_user' || !$overlaps) {
-                return response()->json(['message' => 'You can only manage End Users within your own District(s).'], 403);
+            if ($employee->Role !== 'maker' || !$overlaps) {
+                return response()->json(['message' => 'You can only manage Makers within your own District(s).'], 403);
             }
         }
 
@@ -245,26 +245,26 @@ class EmployeeController extends Controller
         if (array_key_exists('Taluk', $validated)) {
             $newTaluks = $this->asArray($validated['Taluk']);
 
-            // Admin can reassign Taluk(s) for an end_user freely (the
-            // end_user's District already overlaps the admin's own — that
+            // Checker can reassign Taluk(s) for a maker freely (the
+            // maker's District already overlaps the admin's own — that
             // was verified above) — but cannot use a Taluk reassignment to
             // smuggle in a District change.
-            if ($callerRole === 'admin') {
+            if ($callerRole === 'checker') {
                 unset($validated['District']);
             }
             $validated['Taluk'] = $newTaluks;
         }
 
-        // Admin cannot reassign District (only System Admin can) — strip it
+        // Checker cannot reassign District (only Approver can) — strip it
         // out if an admin somehow sends it, to avoid accidental district hops
-        if ($callerRole === 'admin') {
+        if ($callerRole === 'checker') {
             unset($validated['District']);
         }
 
-        // Admin-role employees never carry a Taluk — that field only ever
-        // applies to end_users. Strip it regardless of who's calling, so a
-        // Taluk can never accidentally end up attached to an Admin record.
-        if ($employee->Role === 'admin') {
+        // Checker-role employees never carry a Taluk — that field only ever
+        // applies to makers. Strip it regardless of who's calling, so a
+        // Taluk can never accidentally end up attached to a Checker record.
+        if ($employee->Role === 'checker') {
             unset($validated['Taluk']);
         }
 
@@ -292,12 +292,12 @@ class EmployeeController extends Controller
      * PATCH /api/employees/{id}/status
      *
      * Approval authority:
-     *   - System Admin approves Admins (District only, Taluk is always
-     *     forced empty for admin-role records) AND End Users (both
+     *   - Approver approves Checkers (District only, Taluk is always
+     *     forced empty for admin-role records) AND Makers (both
      *     District and Taluk).
-     *   - Admin approves End Users within their own district(s) only,
+     *   - Checker approves Makers within their own district(s) only,
      *     and may only assign Taluk (District is stripped/ignored — only
-     *     System Admin ever changes an end_user's District).
+     *     Approver ever changes a maker's District).
      */
     public function updateStatus(Request $request, $id)
     {
@@ -309,24 +309,24 @@ class EmployeeController extends Controller
         $caller     = $request->user();
         $callerRole = $caller->role ?? null;
 
-        if ($callerRole === 'admin') {
+        if ($callerRole === 'checker') {
             $callerEmployee  = Employee::where('UserId', $caller->id)->first();
             $callerDistricts = $this->asArray($callerEmployee->District ?? $caller->District ?? null);
             $empDistricts    = $this->asArray($employee->District);
             $overlaps        = !empty(array_intersect($callerDistricts, $empDistricts));
 
-            if ($employee->Role !== 'end_user' || !$overlaps) {
-                return response()->json(['message' => 'You can only approve End Users within your own District(s).'], 403);
+            if ($employee->Role !== 'maker' || !$overlaps) {
+                return response()->json(['message' => 'You can only approve Makers within your own District(s).'], 403);
             }
-        } elseif (!in_array($callerRole, ['system_admin'])) {
+        } elseif (!in_array($callerRole, ['approver'])) {
             return response()->json(['message' => 'You are not authorized to change approval status.'], 403);
         }
 
         $validated = $request->validate([
             'status'       => 'required|in:approved,pending,inactive',
-            'District'     => 'nullable', // system_admin assigning to an admin (array or string)
+            'District'     => 'nullable', // approver assigning to an admin (array or string)
             'District.*'   => 'string|max:255',
-            'Taluk'        => 'nullable', // admin assigning to an end_user (array or string)
+            'Taluk'        => 'nullable', // admin assigning to a maker (array or string)
             'Taluk.*'      => 'string|max:255',
             'AssignedArea' => 'nullable|string|max:255',
             'ApprovalNote' => 'nullable|string|max:500',
@@ -335,22 +335,22 @@ class EmployeeController extends Controller
         $newDistrict = array_key_exists('District', $validated) ? $this->asArray($validated['District']) : null;
         $newTaluk    = array_key_exists('Taluk', $validated) ? $this->asArray($validated['Taluk']) : null;
 
-        // Admin-role employees never carry a Taluk — System Admin only ever
+        // Checker-role employees never carry a Taluk — Approver only ever
         // assigns them District(s). Taluk assignment only applies when the
-        // employee being approved/updated is an end_user. Only override when
+        // employee being approved/updated is a maker. Only override when
         // a Taluk was actually submitted, so a plain status change doesn't
         // trigger an unnecessary write.
-        if ($employee->Role === 'admin' && $newTaluk !== null) {
+        if ($employee->Role === 'checker' && $newTaluk !== null) {
             $newTaluk = [];
         }
 
         // Require area assignment before approval, per role being approved
         if ($validated['status'] === 'approved') {
-            if ($employee->Role === 'admin' && empty($newDistrict) && empty($this->asArray($employee->District))) {
-                return response()->json(['message' => 'Please assign at least one District before approving this Admin.'], 422);
+            if ($employee->Role === 'checker' && empty($newDistrict) && empty($this->asArray($employee->District))) {
+                return response()->json(['message' => 'Please assign at least one District before approving this Checker.'], 422);
             }
-            if ($employee->Role === 'end_user' && empty($newTaluk) && empty($this->asArray($employee->Taluk))) {
-                return response()->json(['message' => 'Please assign at least one Taluk before approving this End User.'], 422);
+            if ($employee->Role === 'maker' && empty($newTaluk) && empty($this->asArray($employee->Taluk))) {
+                return response()->json(['message' => 'Please assign at least one Taluk before approving this Maker.'], 422);
             }
         }
 

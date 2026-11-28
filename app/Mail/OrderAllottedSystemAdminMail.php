@@ -10,9 +10,9 @@ use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
 
 /**
- * Sent to the System Admin(s) when an Admin allots (assigns) an order.
+ * Sent to the Approver(s) when a Checker allots (assigns) an order.
  *
- * Flow: ADMIN -> Allots Order -> CRM updates Order -> Email -> System Admin
+ * Flow: ADMIN -> Allots Order -> CRM updates Order -> Email -> Approver
  */
 class OrderAllottedSystemAdminMail extends Mailable
 {

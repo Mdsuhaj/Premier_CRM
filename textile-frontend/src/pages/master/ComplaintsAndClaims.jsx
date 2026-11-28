@@ -1,7 +1,7 @@
 // src/pages/master/ComplaintsAndClaims.jsx
 //
-// Single page replacing the old Claims.jsx (admin/system_admin) AND
-// EndUserComplaints.jsx (end_user, read-only) — ported from
+// Single page replacing the old Claims.jsx (admin/approver) AND
+// EndUserComplaints.jsx (maker, read-only) — ported from
 // CottonMass_fixed's src/pages/shared/Complaints.jsx to look and behave
 // exactly the same, but backed by the real GET /complaints and
 // PATCH /complaints/{id}/resolve endpoints instead of demo data.
@@ -162,7 +162,7 @@ function DecisionBranch({ decision, reached }) {
 
 export default function ComplaintsAndClaims() {
   const role = localStorage.getItem("role") || "";
-  const canAct = ["admin", "system_admin"].includes(role); // matches backend's resolve() permission
+  const canAct = ["checker", "approver"].includes(role); // matches backend's resolve() permission
 
   const [complaints, setComplaints] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -242,7 +242,7 @@ export default function ComplaintsAndClaims() {
   }, [enriched]);
 
   return (
-    <Layout pageTitle="Complaints & Claims">
+    <Layout pageTitle="Issues & Claims">
       <div className="font-body">
         {error && (
           <div className="mb-4 rounded-lg border px-3.5 py-2.5 text-sm" style={{ background: "rgba(178,58,58,0.08)", borderColor: "rgba(178,58,58,0.25)", color: CLAY }}>

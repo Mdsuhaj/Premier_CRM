@@ -43,11 +43,11 @@ export default function AllocationSystemAdmin({ embedded = false }) {
   const Wrapper = embedded ? Fragment : Layout;
   const wrapperProps = embedded ? {} : { pageTitle: "Employee Allocation" };
 
-  // Which record type System Admin is currently managing. System Admin is
-  // the only role that manages BOTH Admins and End Users:
-  //   - "admin"    → District only (Taluk is never assignable here)
-  //   - "end_user" → both District and Taluk are assignable
-  const [manageRole, setManageRole] = useState("admin");
+  // Which record type Approver is currently managing. Approver is
+  // the only role that manages BOTH Checkers and Makers:
+  //   - "checker"    → District only (Taluk is never assignable here)
+  //   - "maker" → both District and Taluk are assignable
+  const [manageRole, setManageRole] = useState("checker");
 
   const [filter, setFilter] = useState("approved");
   const [admins, setAdmins] = useState([]);
@@ -69,9 +69,9 @@ export default function AllocationSystemAdmin({ embedded = false }) {
   const [addAvailableTaluks, setAddAvailableTaluks] = useState([]);
 
   // Assign District + Taluk modal.
-  // For "admin" → only District is shown/sent (System Admin never assigns
-  // a Taluk to an Admin — that's an end_user-only concept).
-  // For "end_user" → both District and Taluk are shown/sent.
+  // For "checker" → only District is shown/sent (Approver never assigns
+  // a Taluk to a Checker — that's a maker-only concept).
+  // For "maker" → both District and Taluk are shown/sent.
   const [assignTarget, setAssignTarget] = useState(null);
   const [districtValues, setDistrictValues] = useState([]);
   const [talukValues, setTalukValues] = useState([]);
@@ -86,7 +86,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
       const res = await API.get("/employees", { params });
       setAdmins(res.data);
     } catch {
-      setError(`Failed to load ${manageRole === "admin" ? "admins" : "end users"}.`);
+      setError(`Failed to load ${manageRole === "checker" ? "admins" : "end users"}.`);
     } finally {
       setLoading(false);
     }
@@ -113,9 +113,9 @@ export default function AllocationSystemAdmin({ embedded = false }) {
   useEffect(() => { loadTaluks(districtValues); }, [districtValues]);
 
   // Taluk options for the "Add New" modal, scoped to whatever Districts
-  // have been picked so far — only relevant when adding an End User.
+  // have been picked so far — only relevant when adding a Maker.
   useEffect(() => {
-    if (manageRole !== "end_user") { setAddAvailableTaluks([]); return; }
+    if (manageRole !== "maker") { setAddAvailableTaluks([]); return; }
     if (!newAdmin.Districts || newAdmin.Districts.length === 0) { setAddAvailableTaluks([]); return; }
     (async () => {
       try {
@@ -129,7 +129,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
   }, [newAdmin.Districts, manageRole]);
 
   // Switching tabs: close any open modals / clear stale selections so an
-  // Admin's District-only assignment can't bleed into End User mode (or
+  // Checker's District-only assignment can't bleed into Maker mode (or
   // vice versa).
   const switchManageRole = (role) => {
     setManageRole(role);
@@ -147,8 +147,8 @@ export default function AllocationSystemAdmin({ embedded = false }) {
   const openAssign = (emp) => {
     setAssignTarget(emp);
     setDistrictValues(toArr(emp.District));
-    // Admins never carry a Taluk — only District applies to them.
-    setTalukValues(manageRole === "end_user" ? toArr(emp.Taluk) : []);
+    // Checkers never carry a Taluk — only District applies to them.
+    setTalukValues(manageRole === "maker" ? toArr(emp.Taluk) : []);
     setNoteValue("");
   };
 
@@ -157,7 +157,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
       setError("Please select at least one District before approving.");
       return;
     }
-    if (manageRole === "end_user" && talukValues.length === 0) {
+    if (manageRole === "maker" && talukValues.length === 0) {
       setError("Please select at least one Taluk before approving.");
       return;
     }
@@ -167,13 +167,13 @@ export default function AllocationSystemAdmin({ embedded = false }) {
       await API.patch(`/employees/${assignTarget.Id}/status`, {
         status: "approved",
         District: districtValues,
-        Taluk: manageRole === "end_user" && talukValues.length > 0 ? talukValues : undefined,
+        Taluk: manageRole === "maker" && talukValues.length > 0 ? talukValues : undefined,
         ApprovalNote: noteValue.trim() || null,
       });
       setAssignTarget(null);
       load();
     } catch (err) {
-      setError(err.response?.data?.message || `Failed to approve ${manageRole === "admin" ? "admin" : "end user"}.`);
+      setError(err.response?.data?.message || `Failed to approve ${manageRole === "checker" ? "checker" : "end user"}.`);
     } finally {
       setSaving(false);
     }
@@ -185,7 +185,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
     try {
       await API.put(`/employees/${assignTarget.Id}`, {
         District: districtValues,
-        ...(manageRole === "end_user" ? { Taluk: talukValues.length > 0 ? talukValues : [] } : {}),
+        ...(manageRole === "maker" ? { Taluk: talukValues.length > 0 ? talukValues : [] } : {}),
         ApprovalNote: noteValue.trim() || null,
       });
       setAssignTarget(null);
@@ -241,7 +241,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
       await API.post("/employees", {
         ...newAdmin,
         District: newAdmin.Districts,
-        Taluk: manageRole === "end_user" ? newAdmin.Taluks : undefined,
+        Taluk: manageRole === "maker" ? newAdmin.Taluks : undefined,
         Designation: manageRole,
       });
       setShowAdd(false);
@@ -249,22 +249,22 @@ export default function AllocationSystemAdmin({ embedded = false }) {
       setFilter("pending");
       load();
     } catch (err) {
-      setAddError(err.response?.data?.message || `Failed to add ${manageRole === "admin" ? "admin" : "end user"}.`);
+      setAddError(err.response?.data?.message || `Failed to add ${manageRole === "checker" ? "checker" : "end user"}.`);
     } finally {
       setAddLoading(false);
     }
   };
 
-  const isAdminMode = manageRole === "admin";
+  const isAdminMode = manageRole === "checker";
 
   return (
     <Wrapper {...wrapperProps}>
 
       
 
-      {/* ── Admins / End Users tabs ── */}
+      {/* ── Checkers / Makers tabs ── */}
       <div style={{ display: "flex", gap: 8, marginBottom: 18 }}>
-        {[["admin", "Admins"], ["end_user", "End Users"]].map(([role, label]) => (
+        {[["checker", "Checkers"], ["maker", "Makers"]].map(([role, label]) => (
           <button key={role} onClick={() => switchManageRole(role)}
             style={{
               padding: "9px 20px", borderRadius: 10, border: "1.5px solid",
@@ -288,7 +288,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
         <div style={{ flex: 1 }} />
         <button onClick={() => setShowAdd(true)}
           style={{ padding: "9px 20px", borderRadius: 10, border: "none", background: themeG.accent, color: themeG.card, fontFamily: "inherit", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", gap: 7 }}>
-          <PlusIcon /> {isAdminMode ? "Add Admin" : "Add End User"}
+          <PlusIcon /> {isAdminMode ? "Add Checker" : "Add Maker"}
         </button>
       </div>
 
@@ -362,7 +362,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
       </div>
 
       <p style={{ marginTop: 14, fontSize: 13, color: themeG.textSub }}>
-        Showing {admins.length} {isAdminMode ? "admin" : "end user"}{admins.length !== 1 ? "s" : ""} ({filter})
+        Showing {admins.length} {isAdminMode ? "checker" : "end user"}{admins.length !== 1 ? "s" : ""} ({filter})
       </p>
 
       {/* ── Assign District(s) + Taluk(s) + Approve Modal ── */}
@@ -432,7 +432,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
           <div style={modal} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18 }}>
               <h3 style={{ fontFamily: "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif", fontSize: 18, margin: 0, color: themeG.textMain }}>
-                {editMode ? (isAdminMode ? "Edit Admin" : "Edit End User") : selected.Name}
+                {editMode ? (isAdminMode ? "Edit Checker" : "Edit Maker") : selected.Name}
               </h3>
               <button onClick={() => setEditMode(!editMode)}
                 style={{ padding: "6px 14px", borderRadius: 8, border: `1px solid ${themeG.border}`, background: editMode ? "rgba(214,148,38,0.10)" : "rgba(91,155,217,0.10)", color: editMode ? "#8A5A0E" : themeG.accent, cursor: "pointer", fontFamily: "inherit", fontSize: 12, fontWeight: 600 }}>
@@ -494,12 +494,12 @@ export default function AllocationSystemAdmin({ embedded = false }) {
         </div>
       )}
 
-      {/* ── Add Admin Modal ── */}
+      {/* ── Add Checker Modal ── */}
       {showAdd && (
         <div style={overlay} onClick={() => setShowAdd(false)}>
           <div style={{ ...modal, width: 460 }} onClick={(e) => e.stopPropagation()}>
             <h3 style={{ fontFamily: "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif", fontSize: 18, margin: "0 0 18px", color: themeG.textMain }}>
-              {isAdminMode ? "Add New Admin" : "Add New End User"}
+              {isAdminMode ? "Add New Checker" : "Add New Maker"}
             </h3>
             <p style={{ fontSize: 12, color: themeG.textSub, margin: "0 0 16px", background: "rgba(91,155,217,0.07)", borderRadius: 8, padding: "8px 12px", border: "1px solid rgba(91,155,217,0.18)" }}>
               Login: phone number + date of birth (ddmmyy). You can assign {isAdminMode ? "District(s)" : "District(s) and Taluk(s)"} now or during the approval step.
@@ -556,7 +556,7 @@ export default function AllocationSystemAdmin({ embedded = false }) {
             <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
               <button onClick={handleAdd} disabled={addLoading}
                 style={{ flex: 1, padding: "10px", borderRadius: 9, border: "none", background: themeG.accent, color: themeG.card, cursor: addLoading ? "not-allowed" : "pointer", fontFamily: "inherit", fontSize: 14, fontWeight: 700, opacity: addLoading ? 0.6 : 1 }}>
-                {addLoading ? "Adding…" : (isAdminMode ? "Add Admin" : "Add End User")}
+                {addLoading ? "Adding…" : (isAdminMode ? "Add Checker" : "Add Maker")}
               </button>
               <button onClick={() => setShowAdd(false)}
                 style={{ flex: 1, padding: "10px", borderRadius: 9, border: `1px solid ${themeG.border}`, background: themeG.card, color: themeG.textSub, cursor: "pointer", fontFamily: "inherit", fontSize: 14 }}>

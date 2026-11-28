@@ -111,7 +111,7 @@ export default function CustomerDrafts() {
                   <div style={S.itemList}>
                     {itemList.map((it) => (
                       <div key={it.productId} style={S.itemRow}>
-                        <span style={S.itemName}>{it.name} <span style={S.itemCode}>({it.code})</span></span>
+                        <span style={S.itemName}>{it.name}</span>
                         <span style={S.itemQty}>{it.qty}</span>
                       </div>
                     ))}

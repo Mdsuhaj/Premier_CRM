@@ -67,7 +67,7 @@ function App() {
               -> Order Enquiry (review cart + submit) -> My Orders
               -> Track Orders (once dispatched) -> Raise Complaint */}
           <Route path="/customer/dashboard" element={<CustomerDashboard />} />
-          <Route path="/customer/catalog" element={<ProductCatalog />} />
+          <Route path="/customer/catalog" element={<EndUserProductSelection customerMode />} />
           <Route path="/customer/drafts" element={<CustomerDrafts />} />
           <Route path="/customer/enquiry" element={<OrderEnquiry />} />
           <Route path="/customer/orders" element={<CustomerOrders />} />
@@ -78,7 +78,7 @@ function App() {
               now land on the Product Catalog instead. */}
           <Route path="/customer/shop" element={<Navigate to="/customer/catalog" replace />} />
 
-          {/* End User journey (area/taluk-scoped field officer) */}
+          {/* Maker journey (area/taluk-scoped field officer) */}
           <Route path="/end-user/dashboard" element={<EndUserDashboard />} />
           <Route path="/end-user/customers" element={<EndUserCustomerList />} />
           <Route path="/end-user/customers/add" element={<EndUserAddCustomer />} />
@@ -154,7 +154,7 @@ function App() {
           <Route path="/master/erp-sale-orders" element={<ErpSaleOrders />} />
           <Route path="/master/credit-limit" element={<CreditLimit />} />
 
-          {/* Admin Master (Super Admin only) */}
+          {/* Admin Master (Admin only) */}
           <Route path="/master/admin-master/users" element={<AdminMasterUsers />} />
           <Route path="/master/admin-master/users/add" element={<AdminMasterUserForm />} />
           <Route path="/master/admin-master/users/:id/edit" element={<AdminMasterUserForm />} />

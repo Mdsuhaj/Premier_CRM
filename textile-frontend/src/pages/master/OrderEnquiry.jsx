@@ -54,7 +54,7 @@
 //     as every other empty cell in this table — not a special "unassigned"
 //     word, just "nothing here yet").
 //
-// Super Admin sees this screen read-only (no action buttons), matching
+// Admin sees this screen read-only (no action buttons), matching
 // how the rest of Master data behaves for that role.
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -81,8 +81,8 @@ export default function OrderEnquiry() {
   const navigate = useNavigate();
   const role = localStorage.getItem("role") || "";
   const user = JSON.parse(localStorage.getItem("user") || "{}");
-  const readOnly = role === "super_admin";
-  const canAct = ["admin", "system_admin", "end_user"].includes(role);
+  const readOnly = role === "admin";
+  const canAct = ["checker", "approver", "maker"].includes(role);
 
   const [tab, setTab] = useState("all"); // all | pending | approved | rejected
   const [orders, setOrders] = useState([]);
@@ -95,23 +95,23 @@ export default function OrderEnquiry() {
     setError("");
     try {
       const params = { status_in: PIPELINE_STATUSES };
-      // System Admin's queue should only ever show orders Admin has
+      // Approver's queue should only ever show orders Checker has
       // already allocated stock to in Marketing Review — matches the
       // same server-side gate now enforced in OrderController@updateStatus.
-      if (role === "system_admin") params.allocated_only = 1;
+      if (role === "approver") params.allocated_only = 1;
       const res = await API.get("/orders", { params });
       // Personal view: everyone only sees enquiries they're following
       // themselves, EXCEPT still-unclaimed "pending" ones, which have to
       // stay visible to everyone so someone can actually claim them.
-      // (If you ever want Super Admin to see the full unfiltered list for
+      // (If you ever want Admin to see the full unfiltered list for
       // oversight instead, that's the one spot to special-case.)
-      // System Admin = Marketing Head, giving Final Approval (O2C Step 4).
+      // Approver = Marketing Head, giving Final Approval (O2C Step 4).
       // That's a company-wide approval queue, not a personal "my
       // enquiries" list — the Marketing Head has to see every placed
       // enquiry waiting on them, no matter which Marketing user assigned
       // it to themselves. Everyone else still only sees what they're
       // personally following (plus unclaimed pending enquiries).
-      const mine = role === "system_admin"
+      const mine = role === "approver"
         ? res.data
         : res.data.filter(
             (o) => o.Status === "pending" || String(o.AssignedToId ?? "") === String(user.Id ?? "")
@@ -225,7 +225,7 @@ export default function OrderEnquiry() {
   // three cases this covers. Approve is only ever shown for pending/
   // assigned rows (see the table below), so an already-approved row can
   // never reach this function — it only ever has "View" instead.
-  const isFinalApprover = role === "system_admin";
+  const isFinalApprover = role === "approver";
 
   const handleApprove = (o) => {
     if (o.Status === "pending") {
@@ -236,7 +236,7 @@ export default function OrderEnquiry() {
       goToAddOrder(o); // resume filling in the order details
       return;
     }
-    // Placed and ready — only the Marketing Head (system_admin) can give
+    // Placed and ready — only the Marketing Head (approver) can give
     // the real, final approval from here. Marketing (admin) has nothing
     // left to do on this row; it just sits in the Marketing Head's
     // pending queue until they act on it (O2C Step 4).
@@ -361,9 +361,9 @@ export default function OrderEnquiry() {
         <Arrow />
         <LegendStep label="Add Order" desc="Marketing confirms price, specs, delivery" />
         <Arrow />
-        <LegendStep label="Final Approval" desc="Marketing Head (System Admin) only" />
+        <LegendStep label="Final Approval" desc="Marketing Head (Approver) only" />
         <Arrow />
-        <LegendStep label="Approved" desc="Real order — pushed to ERP by System Admin" />
+        <LegendStep label="Approved" desc="Real order — pushed to ERP by Approver" />
       </div>
     </Layout>
   );

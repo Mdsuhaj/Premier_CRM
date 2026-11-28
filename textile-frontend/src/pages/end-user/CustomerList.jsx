@@ -1,13 +1,13 @@
 // src/pages/end-user/CustomerList.jsx
 //
-// Customer List for the "end_user" role (area/taluk-scoped field officer).
+// Customer List for the "maker" role (area/taluk-scoped field officer).
 // Same GET /customers call as the master Customer List, but the backend
-// already scopes the result to this end_user's assigned Taluk(s) — see
+// already scopes the result to this maker's assigned Taluk(s) — see
 // CustomerController::index() — so no extra filtering is needed here.
 //
 // Kept simpler than the master page on purpose: a field officer can add
 // customers in their area, but editing/deleting customer master records
-// stays an admin/system_admin action, so those buttons aren't included.
+// stays an admin/approver action, so those buttons aren't included.
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import EndUserLayout from "../../components/EndUserLayout";
@@ -66,7 +66,7 @@ export default function EndUserCustomerList() {
   useEffect(() => {
     const role = localStorage.getItem("role");
     if (!role) { navigate("/login"); return; }
-    if (role !== "end_user") { navigate("/dashboard"); return; }
+    if (role !== "maker") { navigate("/dashboard"); return; }
   }, []);
 
   const [search, setSearch] = useState("");
@@ -81,7 +81,7 @@ export default function EndUserCustomerList() {
     try {
       const res = await API.get("/customers");
       const mapped = res.data.map((c) => ({
-        id: c.Code,
+        id: c.ErpCode || c.Code,
         dbId: c.Id,
         name: c.Name,
         phone: c.Phone,

@@ -124,7 +124,7 @@ function CustomerListTab({ themeG, navigate }) {
     try {
       const res = await API.get("/customers");
       const mapped = res.data.map((c) => ({
-        id: c.Code,
+        id: c.ErpCode || c.Code,
         dbId: c.Id,
         name: c.Name,
         phone: c.Phone,
@@ -327,7 +327,7 @@ function CustomerOrdersTab({ themeG, navigate }) {
   }, [selected]);
 
   const filteredCustomers = customers.filter((c) =>
-    c.Name.toLowerCase().includes(search.toLowerCase()) || c.Code.toLowerCase().includes(search.toLowerCase())
+    c.Name.toLowerCase().includes(search.toLowerCase()) || c.Code.toLowerCase().includes(search.toLowerCase()) || String(c.ErpCode || "").toLowerCase().includes(search.toLowerCase())
   );
 
   const totalValue = orders.reduce((s, o) => s + (parseFloat(o.TotalAmount) || 0), 0);
@@ -360,7 +360,7 @@ function CustomerOrdersTab({ themeG, navigate }) {
               }}
             >
               <p style={{ margin: "0 0 2px", fontSize: 13.5, fontWeight: 600, color: themeG.textMain }}>{c.Name}</p>
-              <p style={{ margin: 0, fontSize: 11.5, color: themeG.textSub }}>{c.Code} · {c.orders_count ?? 0} order(s)</p>
+              <p style={{ margin: 0, fontSize: 11.5, color: themeG.textSub }}>{c.ErpCode || c.Code} · {c.orders_count ?? 0} order(s)</p>
             </div>
           ))}
         </div>
@@ -495,7 +495,7 @@ function CustomerStatusTab({ themeG, navigate }) {
               <tr><td colSpan={7} style={{ ...td, textAlign: "center", padding: 30, color: themeG.textSub }}>No customers in this filter.</td></tr>
             ) : customers.map((c) => (
               <tr key={c.Id} style={{ borderBottom: "1px solid rgba(46,122,114,0.08)" }}>
-                <td style={{ ...td, fontWeight: 600, color: themeG.accent, cursor: "pointer" }} onClick={() => navigate(`/master/customers/${c.Id}`)}>{c.Code}</td>
+                <td style={{ ...td, fontWeight: 600, color: themeG.accent, cursor: "pointer" }} onClick={() => navigate(`/master/customers/${c.Id}`)}>{c.ErpCode || c.Code}</td>
                 <td style={td}>{c.Name}</td>
                 <td style={td}>{c.Phone}</td>
                 <td style={td}>{c.District}</td>

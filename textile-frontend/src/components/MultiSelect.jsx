@@ -2,7 +2,7 @@ import { useState } from "react";
 
 /**
  * MultiSelect — checkbox-chip picker for assigning MULTIPLE areas
- * (Districts or Taluks) to an Admin / End User.
+ * (Districts or Taluks) to a Checker / Maker.
  *
  * value:    string[]  (selected items)
  * options:  string[]  (all available items to pick from)

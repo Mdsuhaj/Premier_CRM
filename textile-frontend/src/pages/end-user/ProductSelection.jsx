@@ -1,6 +1,6 @@
 // src/pages/end-user/ProductSelection.jsx
 //
-// End User (Field Officer) version of the "Secondary Order Portal" —
+// Maker (Field Officer) version of the "Secondary Order Portal" —
 // same layout as the customer-facing ProductCatalog.jsx, plus a Select
 // Customer dropdown up top (scoped to the officer's own assigned area).
 // Picking a customer fills in the Customer Information header; "Sales
@@ -32,14 +32,38 @@
 // "+ Add" with qty 0, "Save as Draft" with an empty cart, and
 // "View Cart & Submit" with an empty cart now show an alert asking the
 // officer to select at least one product.
-import { useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
+//
+// ── CHANGE (customer mode) ──
+// Pass customerMode to reuse this page for a logged-in customer inside
+// CustomerLayout: their own ERP customer is loaded from /my-customer, the
+// area / customer pickers, Sales Officer, Tax / Payment / CD / Price /
+// Delivery Point, Available quantities and Drafts buttons are hidden, and
+// "View Cart & Submit" goes to /customer/enquiry.
+//
+// ── CHANGE (Product Name dropdown + Shade list) ──
+// "Product Category" is now a dropdown of the client's product names
+// (PRODUCT_NAME_OPTIONS). Picking one filters the ERP list server-side
+// (name_terms). The Short No / Shade search box lists EVERY shade of the
+// chosen product (GET /product-filter-options), ascending. The Blouse
+// table shows the shade in full (wraps instead of being cut).
+//
+// ── CHANGE (typed product name) ──
+// Product Category is both a dropdown and a free-text box. Typing a name
+// that is not in the list (e.g. "strawberry") filters the table by product
+// name (search=) and narrows the Shade list to those products too.
+import { Fragment, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import EndUserLayout from "../../components/EndUserLayout";
+import CustomerLayout from "../../components/CustomerLayout";
 import { useTheme } from "../../ThemeContext";
 import { getG } from "../../theme";
 import API from "../../services/api";
 import { getCart, addToCart, subscribeToCart, clearCart, replaceCart } from "../../utils/endUserCart";
 import { saveDraft, updateDraft, getDraft } from "../../utils/endUserDrafts";
+import { getDraft as getCustomerDraft, saveDraft as saveCustomerDraft } from "../../utils/customerDrafts";
+import { getDraftSession, setDraftSession, clearDraftSession } from "../../utils/draftSession";
+import { OPTION_TYPES, TAX_TEMPLATES, taxRemark, PAYMENT_METHODS, paymentRemark, DEFAULT_PRICE_OPTIONS, optionTypeOf, MTR_PRESETS } from "../../utils/orderOptions";
+import { getOrderOptions, saveOrderOptions, subscribeToOrderOptions } from "../../utils/endUserOrderOptions";
 import { BRAND } from "../../brand";
 import SuggestInput from "../../components/SuggestInput";
 
@@ -80,7 +104,7 @@ function qtyColumnLabel(uom) {
 }
 const DUMMY_SWATCHES = ["#8FD9A8", "#7FD1E0", "#E893C9", "#9A9AA5", "#F0A15C", "#B7A6E0"];
 
-// Real Sort No wins; auto-generated Code is only a last-resort fallback.
+// Real Short No wins; auto-generated Code is only a last-resort fallback.
 function sortNoFor(product) {
   return product.SortNo || product.Code || "—";
 }
@@ -114,6 +138,69 @@ const UOM_OPTIONS = [
 ];
 const uomLabel = (value) => UOM_OPTIONS.find((o) => o.value === value)?.label || value;
 
+// Product Name dropdown (from Premier_Details.xlsx). `terms`: the words that must ALL appear in the
+// ERP product description; with several terms, a product matching ANY one of them is listed.
+// "All products" is always offered first, so no product can ever be hidden by a missing name.
+const PRODUCT_NAME_OPTIONS = {
+  "Blouse": [
+    { label: "Ruby", terms: ["Ruby"] },
+    { label: "Pratishta", terms: ["Pratishta", "Pratista"] },
+    { label: "Top Star", terms: ["Top Star"] },
+  ],
+  "Dhoti": [
+    { label: "Chakravarthy", terms: ["Chakravarthy"], group: "Dhoti" },
+    { label: "Chakravarthy BB", terms: ["Chakravarthy BB"], group: "Dhoti" },
+    { label: "Chakravarthy Premium", terms: ["Chakravarthy Premium"], group: "Dhoti" },
+    { label: "Chakravarthy Supreme", terms: ["Chakravarthy Supreme"], group: "Dhoti" },
+    { label: "Chakravarthy Super Dlx", terms: ["Chakravarthy Super"], group: "Dhoti" },
+    { label: "Chalukya", terms: ["Chalukya"], group: "Dhoti" },
+    { label: "Chalukya BB", terms: ["Chalukya BB"], group: "Dhoti" },
+    { label: "Cool Touch", terms: ["Cool Touch"], group: "Dhoti" },
+    { label: "Chatrapati Maharaj Super Delux", terms: ["Chatrapati Maharaj", "Chatrapathi Maharaj"], group: "Dhoti" },
+    { label: "Ever Fresh - Anti Microbial", terms: ["Ever Fresh"], group: "Dhoti" },
+    { label: "Kerala Express", terms: ["Kerala Express"], group: "Dhoti" },
+    { label: "Mahasamrat 3.7 Box", terms: ["Mahasamrat 3.7"], group: "Dhoti" },
+    { label: "Mahasamrat Supreme", terms: ["Mahasamrat Supreme"], group: "Dhoti" },
+    { label: "Mahasamrat Super Dlx", terms: ["Mahasamrat Super"], group: "Dhoti" },
+    { label: "Mourya Supreme", terms: ["Mourya Supreme"], group: "Dhoti" },
+    { label: "Prime King", terms: ["Prime King"], group: "Dhoti" },
+    { label: "Shahuji Maharaj Super Dlx", terms: ["Shahuji Maharaj"], group: "Dhoti" },
+    { label: "Shivaji Supreme", terms: ["Shivaji Supreme"], group: "Dhoti" },
+    { label: "Shivaji Super Dlx", terms: ["Shivaji Super"], group: "Dhoti" },
+    { label: "Sugantham", terms: ["Sugantham"], group: "Dhoti" },
+    { label: "Vasanth Utsav", terms: ["Vasanth Utsav"], group: "Dhoti" },
+    { label: "Vasanth Utsav Deluxe", terms: ["Vasanth Utsav Delux", "Vasanth Utsav Dlx"], group: "Dhoti" },
+    { label: "Vasantham", terms: ["Vasantham"], group: "Dhoti" },
+    { label: "Governor Spl", terms: ["Governor Spl", "Governor Special"], group: "Cotton Dhoti - BO Grey" },
+    { label: "Prime Minister Spl", terms: ["Prime Minister Spl", "Prime Minister Special"], group: "Cotton Dhoti - BO Grey" },
+    { label: "Bharat Ratna Spl", terms: ["Bharat Ratna Spl", "Bharat Ratna Special"], group: "Cotton Dhoti - BO Grey" },
+    { label: "Rastrapathy Super Dlx", terms: ["Rastrapathy"], group: "Cotton Dhoti - BO Grey" },
+    { label: "Governor Super Dlx", terms: ["Governor Super"], group: "Cotton Dhoti - BO Grey" },
+    { label: "Governor Supreme", terms: ["Governor Supreme"], group: "Cotton Dhoti - BO Grey" },
+    { label: "Ashoka", terms: ["Ashoka"], group: "Cotton Dhoti - BO Fabric" },
+    { label: "Real Diamond", terms: ["Real Diamond"], group: "Cotton Dhoti - BO Fabric" },
+    { label: "Chiranjeevi 2 in 1", terms: ["Chiranjeevi 2"], group: "Cotton Dhoti - BO Fabric" },
+    { label: "Chiranjeevi 3 in 1", terms: ["Chiranjeevi 3"], group: "Cotton Dhoti - BO Fabric" },
+    { label: "Rajaraja", terms: ["Rajaraja"], group: "Cotton Dhoti - BO Fabric" },
+  ],
+  "Uniform Shirting": [
+    { label: "Senator", terms: ["Senator"] },
+    { label: "Grandslam", terms: ["Grandslam"] },
+    { label: "Silver Touch / Super Touch", terms: ["Silver Touch", "Super Touch"] },
+    { label: "Swiss Cotton", terms: ["Swiss Cotton"] },
+    { label: "Swiss Cotton Spl", terms: ["Swiss Cotton Spl", "Swiss Cotton Special"] },
+    { label: "ACC", terms: ["ACC"] },
+  ],
+  "Uniform Suiting": [
+    { label: "Wimbledon Supreme", terms: ["Wimbledon"] },
+    { label: "Windsor Supreme", terms: ["Windsor"] },
+    { label: "Major", terms: ["Major"] },
+    { label: "Champion (Matty)", terms: ["Champion"] },
+    { label: "Victoria", terms: ["Victoria"] },
+    { label: "Winchester Spl", terms: ["Winchester Spl", "Winchester Special"] },
+  ],
+};
+
 // Dhoti-family SubTypes use "Border No" instead of "Shade No".
 const DHOTI_SUBTYPES = new Set(["Dhoti", "dhoti", "Cotton Dhoti Grey", "cotton dhoti grey", "BO Grey - Dhothies", "Cotton Dhoti Fabric", "cotton dhoti fabric", "BO Fabric - Dhothies"]);
 function isDhotiSubType(subType) {
@@ -127,15 +214,65 @@ function formatDate(d) {
   return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }).replace(/ /g, "-");
 }
 
-export default function ProductSelection() {
+// Dropdown you can type into: the list filters as you type.
+function SearchSelect({ options, value, onChange, placeholder, disabled, inputStyle, menuStyle, itemStyle, emptyStyle }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const selected = options.find((o) => String(o.value) === String(value));
+  const q = query.trim().toLowerCase();
+  const filtered = (q ? options.filter((o) => o.label.toLowerCase().includes(q)) : options).slice(0, 100);
+
+  return (
+    <div style={{ position: "relative" }}>
+      <input
+        style={inputStyle}
+        disabled={disabled}
+        placeholder={placeholder}
+        value={open ? query : selected?.label || ""}
+        onFocus={(e) => { setQuery(""); setOpen(true); e.target.select(); }}
+        onBlur={() => setOpen(false)}
+        onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
+      />
+      {open && !disabled && (
+        <div style={menuStyle}>
+          {filtered.length === 0 ? (
+            <div style={emptyStyle}>No match for "{query}".</div>
+          ) : (
+            filtered.map((o) => (
+              <div
+                key={o.value}
+                style={itemStyle}
+                onMouseDown={() => { onChange(String(o.value)); setOpen(false); }}
+              >
+                {o.label}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function ProductSelection({ customerMode = false }) {
   const { isDark } = useTheme();
   const themeG = getG(isDark);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const Shell = customerMode ? CustomerLayout : EndUserLayout; // customers use the same page inside their own layout
   const user = JSON.parse(localStorage.getItem("user") || "{}");
 
   const [customers, setCustomers] = useState([]);
-  const customerId = params.get("customerId") || "";
+  const [myCustomerId, setMyCustomerId] = useState(""); // customers: their own ERP customer
+  const customerId = customerMode ? myCustomerId : (params.get("customerId") || "");
+  const areaCode = params.get("areaCode") || "";
+  const [areas, setAreas] = useState([]);
+  const [customersLoading, setCustomersLoading] = useState(false);
+  // Customer search bar (code or name) — picking a result fills Area + Customer.
+  const [custQuery, setCustQuery] = useState("");
+  const [custResults, setCustResults] = useState([]);
+  const [custMenuOpen, setCustMenuOpen] = useState(false);
+  const [custSearching, setCustSearching] = useState(false);
   const draftId = params.get("draftId") || "";
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -149,6 +286,8 @@ export default function ProductSelection() {
   // Combined Product Name search + dropdown.
   const [nameQuery, setNameQuery] = useState("");
   const [nameMenuOpen, setNameMenuOpen] = useState(false);
+  const [nameSel, setNameSel] = useState(null);          // chosen entry of PRODUCT_NAME_OPTIONS (null = all)
+  const [filterOpts, setFilterOpts] = useState({ shades: [], sortNos: [] }); // full Shade / Short No lists for the search box
   const nameBoxRef = useRef(null);
 
   // ── Hover card that shows the full product name ──
@@ -164,13 +303,14 @@ export default function ProductSelection() {
   // Keeps the two Blouse split tables scrolling together.
   const leftScrollRef = useRef(null);
   const rightScrollRef = useRef(null);
+  const singleScrollRef = useRef(null);   // the non-Blouse product table
   const handleSplitScroll = (which) => (e) => {
     setNameTip(null);
     const target = which === "left" ? rightScrollRef.current : leftScrollRef.current;
     if (target && target.scrollTop !== e.target.scrollTop) target.scrollTop = e.target.scrollTop;
   };
 
-  // Secondary filter row: Sort No / Shade search + UOM dropdown.
+  // Secondary filter row: Short No / Shade search + UOM dropdown.
   const [secondaryQuery, setSecondaryQuery] = useState("");
   const [uomFilter, setUomFilter] = useState("Box");
 
@@ -178,8 +318,19 @@ export default function ProductSelection() {
   const [rowQty, setRowQty] = useState({});
   const [rowRemarks, setRowRemarks] = useState({});
   const [justAddedId, setJustAddedId] = useState(null);
+  const [rowMtr, setRowMtr] = useState({});       // Blouse: Mtr per Qty (editable), by RowKey
+  const [rowQty50, setRowQty50] = useState({});   // Dhoti / Shirting / Suiting: 50 Pcs cases
+  const [rowQty100, setRowQty100] = useState({}); // … 100 Pcs cases
+  const [packing, setPacking] = useState({});     // RowKey -> { mtr50, mtr100 } from Oracle PACKINGSLIP
+  const [availMtr, setAvailMtr] = useState({});   // Blouse: available metres per row (RowKey)
+  const [mtrPreset, setMtrPreset] = useState(MTR_PRESETS[0]?.value || "");
 
   const [cart, setCart] = useState([]);
+  // Tax / CD Flag / Price for each garment type + ONE Delivery Point for the order.
+  const [orderOptions, setOrderOptionsState] = useState(() => getOrderOptions(""));
+  const [deliveryPoints, setDeliveryPoints] = useState([]);
+  const [priceOptions, setPriceOptions] = useState(DEFAULT_PRICE_OPTIONS);
+  const [optionsLoaded, setOptionsLoaded] = useState(false);
 
   const [viewportWidth, setViewportWidth] = useState(typeof window !== "undefined" ? window.innerWidth : 1200);
   useEffect(() => {
@@ -189,15 +340,60 @@ export default function ProductSelection() {
   }, []);
   const isNarrow = viewportWidth < 1100;
 
+  // Customers for the chosen area code (ORDERPARTNER.AREACODE -> BUSINESSPARTNER.SHORTNAME).
+  // If the page is opened with only a customerId (draft / back link), just that customer is loaded.
+  // Debounced customer search (code / name) for the search bar.
+  useEffect(() => {
+    const q = custQuery.trim();
+    if (!custMenuOpen || q === "") { setCustResults([]); return; }
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      setCustSearching(true);
+      try {
+        const res = await API.get("/customer-search", { params: { q } });
+        if (!cancelled) setCustResults(Array.isArray(res.data) ? res.data : []);
+      } catch {
+        if (!cancelled) setCustResults([]);
+      } finally {
+        if (!cancelled) setCustSearching(false);
+      }
+    }, 300);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [custQuery, custMenuOpen]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!areaCode) {
+      if (!customerId) { setCustomers([]); return; }
+      API.get("/customers", { params: { source: "oracle", numberid: customerId } })
+        .then((r) => { if (!cancelled) setCustomers(r.data); })
+        .catch(() => { });
+      return () => { cancelled = true; };
+    }
+    setCustomersLoading(true);
+    API.get("/customers", { params: { source: "oracle", area: areaCode } })
+      .then((r) => { if (!cancelled) setCustomers(r.data); })
+      .catch(() => { if (!cancelled) setError("Failed to load customers for this area."); })
+      .finally(() => { if (!cancelled) setCustomersLoading(false); });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line
+  }, [areaCode, customerId]);
+
+
   useEffect(() => {
     const role = localStorage.getItem("role");
-    if (role !== "end_user") { navigate("/login"); return; }
+    if (role !== (customerMode ? "customer" : "maker")) { navigate("/login"); return; }
     (async () => {
       try {
-        const custRes = await API.get("/customers", { params: { source: "oracle" } });
-        setCustomers(custRes.data);
-      } catch {
-        setError("Failed to load customers. Please refresh.");
+        if (customerMode) {
+          const me = await API.get("/my-customer");
+          setMyCustomerId(String(me.data?.numberid || ""));
+          return;
+        }
+        const areaRes = await API.get("/customer-areas");
+        setAreas(areaRes.data);
+      } catch (err) {
+        setError(customerMode ? (err?.response?.data?.message || "Could not load your account details.") : "Failed to load area codes. Please refresh.");
       } finally {
         setLoading(false);
       }
@@ -212,12 +408,64 @@ export default function ProductSelection() {
     return unsub;
   }, [customerId]);
 
-  // Resume-a-draft: restore the draft's items into this customer's cart.
+  // Keep the Tax / CD Flag / Price / Delivery Point choices live for the active customer.
   useEffect(() => {
+    setOrderOptionsState(getOrderOptions(customerId));
+    const unsub = subscribeToOrderOptions(() => setOrderOptionsState(getOrderOptions(customerId)));
+    return unsub;
+  }, [customerId]);
+
+  // Delivery points (Oracle) + Price codes for the chosen customer.
+  useEffect(() => {
+    if (!customerId || customerMode) return;   // customers have no delivery point / price choices
+    let cancelled = false;
+    setOptionsLoaded(false);
+    (async () => {
+      try {
+        const res = await API.get(`/order-options/${encodeURIComponent(customerId)}`);
+        if (cancelled) return;
+        const dps = Array.isArray(res.data?.deliveryPoints) ? res.data.deliveryPoints : [];
+        setDeliveryPoints(dps);
+        if (Array.isArray(res.data?.priceListCodes) && res.data.priceListCodes.length) {
+          setPriceOptions(res.data.priceListCodes);
+        }
+        // Keep a saved choice if it still exists; a single address is pre-selected.
+        const cur = getOrderOptions(customerId);
+        let dp = cur.deliveryPoint;
+        if (dp && !dps.includes(dp)) dp = "";
+        if (!dp && dps.length === 1) dp = dps[0];
+        if (dp !== cur.deliveryPoint) saveOrderOptions(customerId, { ...cur, deliveryPoint: dp });
+      } catch {
+        if (!cancelled) setDeliveryPoints([]);
+      } finally {
+        if (!cancelled) setOptionsLoaded(true);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [customerId]);
+
+  // Resume-a-draft: restore the draft's items (and its Tax / CD Flag / Price /
+  // Delivery Point choices) into this customer's cart.
+  useEffect(() => {
+    // Customer: restore the saved customer draft (same Drafts page as before) and hand its Additional
+    // Details (date / ref / remarks) to the cart page.
+    if (customerMode) {
+      if (!draftId || !customerId) return;
+      const cd = getCustomerDraft(draftId);
+      if (cd) {
+        const lines = (cd.items || []).map((it) => it.line).filter(Boolean);   // drafts saved before this change have no cart lines
+        if (lines.length) replaceCart(customerId, lines);
+        setDraftSession({ draftId, requestedDate: cd.requestedDate || "", refNo: cd.refNo || "", remarks: cd.remarks || "" });
+      }
+      return;
+    }
     if (!draftId || !customerId) return;
     const d = getDraft(draftId);
     if (d && Array.isArray(d.items)) {
       replaceCart(customerId, d.items);
+    }
+    if (d && d.orderOptions) {
+      saveOrderOptions(customerId, d.orderOptions);
     }
     // eslint-disable-next-line
   }, [draftId, customerId]);
@@ -234,7 +482,18 @@ export default function ProductSelection() {
   const customer = customers.find((c) => String(c.numberid) === String(customerId)) || null;
 
   const setCustomerId = (id) => {
-    setParams(id ? { customerId: id } : {});
+    setParams(id ? { areaCode, customerId: id } : { areaCode });
+  };
+  // Picking a different area clears the customer.
+  const setAreaCode = (code) => {
+    setParams(code ? { areaCode: code } : {});
+  };
+
+  // Picking a search result sets BOTH the area code and the customer.
+  const pickSearchedCustomer = (r) => {
+    setParams({ areaCode: r.areacode, customerId: String(r.numberid) });
+    setCustQuery(r.customerCode ? `${r.customerCode}-${r.shortname}` : r.shortname);
+    setCustMenuOpen(false);
   };
 
   // Tabs are fixed - the Oracle feed only ever returns these types.
@@ -247,10 +506,12 @@ export default function ProductSelection() {
   const [debouncedName, setDebouncedName] = useState("");
   const [debouncedSecondary, setDebouncedSecondary] = useState("");
 
+  // Free text typed in Product Category (a name that is NOT in the dropdown, e.g. "strawberry")
+  // filters the table by product name after a short pause. A name picked from the list uses name_terms instead.
   useEffect(() => {
-    const t = setTimeout(() => { setDebouncedName(nameQuery.trim()); setPage(1); }, 350);
+    const t = setTimeout(() => { setDebouncedName(nameSel ? "" : nameQuery.trim()); setPage(1); }, 350);
     return () => clearTimeout(t);
-  }, [nameQuery]);
+  }, [nameQuery, nameSel]);
 
   useEffect(() => {
     const t = setTimeout(() => { setDebouncedSecondary(secondaryQuery.trim()); setPage(1); }, 350);
@@ -272,6 +533,7 @@ export default function ProductSelection() {
       params: {
         source: "oracle",
         type: activeSubType,
+        name_terms: nameSel ? nameSel.terms.join("|") : "",
         search: debouncedName,
         sort_shade: debouncedSecondary,
         page,
@@ -292,7 +554,20 @@ export default function ProductSelection() {
         if (!ctrl.signal.aborted) setProductsLoading(false);
       });
     return () => ctrl.abort();
-  }, [customerId, activeSubType, debouncedName, debouncedSecondary, page]);
+  }, [customerId, activeSubType, nameSel, debouncedName, debouncedSecondary, page]);
+
+  // Full Short No / Shade lists for the selected product (not just the 100 rows on screen).
+  useEffect(() => {
+    if (!customerId || activeSubType === "Others") { setFilterOpts({ shades: [], sortNos: [] }); return; }
+    const ctrl = new AbortController();
+    API.get("/product-filter-options", {
+      params: { type: activeSubType, name_terms: nameSel ? nameSel.terms.join("|") : "", search: debouncedName },
+      signal: ctrl.signal,
+    })
+      .then((res) => setFilterOpts({ shades: res.data.shades || [], sortNos: res.data.sort_nos || [] }))
+      .catch(() => { });
+    return () => ctrl.abort();
+  }, [customerId, activeSubType, nameSel, debouncedName]);
 
   const switchType = (t) => {
     setActiveType(t);
@@ -300,7 +575,7 @@ export default function ProductSelection() {
     setProducts([]);
     setTotalRows(0);
     setNameTip(null);
-    setNameQuery(""); setDebouncedName(""); setNameMenuOpen(false);
+    setNameQuery(""); setNameSel(null); setDebouncedName(""); setNameMenuOpen(false);
     setSecondaryQuery(""); setDebouncedSecondary("");
   };
 
@@ -310,41 +585,56 @@ export default function ProductSelection() {
     setPage(Math.min(Math.max(1, p), totalPages));
     leftScrollRef.current?.scrollTo({ top: 0 });
     rightScrollRef.current?.scrollTo({ top: 0 });
+    singleScrollRef.current?.scrollTo({ top: 0 });
   };
 
   // Reset both table halves to the top whenever the rendered rows change.
   useLayoutEffect(() => {
     if (leftScrollRef.current) leftScrollRef.current.scrollTop = 0;
     if (rightScrollRef.current) rightScrollRef.current.scrollTop = 0;
+    if (singleScrollRef.current) singleScrollRef.current.scrollTop = 0;
   }, [products]);
 
   // Fresh search per Type/SubType, not carried over.
   useEffect(() => {
     setNameQuery("");
+    setNameSel(null);
     setNameMenuOpen(false);
     setSecondaryQuery("");
     // Blouse is always sold by Pieces; everything else defaults to Box.
     setUomFilter(activeSubType === "Blouse" ? "Pieces" : "Box");
   }, [activeSubType]);
 
-  // Suggestions come from the rows already on screen (max 50).
-  const suggestionNames = useMemo(() => {
-    const q = nameQuery.trim().toLowerCase();
-    const names = Array.from(new Set(products.map((p) => p.Name).filter(Boolean)));
-    return (q ? names.filter((n) => n.toLowerCase().includes(q)) : names).slice(0, 50);
-  }, [products, nameQuery]);
+  // Product Name dropdown: the names from the client's list for the open tab, typed text just narrows them.
+  const nameOptions = useMemo(() => {
+    const q = nameSel ? "" : nameQuery.trim().toLowerCase();   // a picked name shows the whole list again
+    const all = PRODUCT_NAME_OPTIONS[activeSubType] || [];
+    return q ? all.filter((o) => o.label.toLowerCase().includes(q)) : all;
+  }, [activeSubType, nameQuery, nameSel]);
 
-  // Sort No / Shade suggestions: the Sort No and Shade values of the rows
-  // currently loaded (the server already narrows them as you type).
+  // The list opens when nothing is typed, a name is picked, or the typed text matches a name.
+  // Any other typed word (e.g. "strawberry") has no list entry: it just filters the table.
+  const showNameMenu = nameMenuOpen && (!!nameSel || !nameQuery.trim() || nameOptions.length > 0);
+
+  const pickName = (opt) => {
+    setNameSel(opt);          // null = all products of the tab
+    setNameQuery(opt ? opt.label : "");
+    setNameMenuOpen(false);
+    setSecondaryQuery("");    // a Shade typed for another product must not linger
+    setPage(1);
+  };
+
+  // Short No / Shade suggestions: every Shade of the chosen product, ascending (1 to 650 first, then the
+  // other shades), then the Short Nos. Falls back to the rows on screen if the list could not be loaded.
   const sortShadeOptions = useMemo(() => {
+    if (filterOpts.shades.length || filterOpts.sortNos.length) return [...filterOpts.shades, ...filterOpts.sortNos];
     const vals = [];
-    products.forEach((p, i) => {
-      if (p.SortNo) vals.push(String(p.SortNo));
-      else if (p.Code) vals.push(String(p.Code));
+    products.forEach((p) => {
       if (p.ShadeNo) vals.push(String(p.ShadeNo));
+      if (p.SortNo) vals.push(String(p.SortNo));
     });
     return Array.from(new Set(vals));
-  }, [products]);
+  }, [filterOpts, products]);
 
   // Filtering happens on the server - `products` is already the filtered page.
   const tableProducts = products;
@@ -365,16 +655,90 @@ export default function ProductSelection() {
 
   const getRowRemarks = (id) => rowRemarks[id] ?? "";
   const setRowRemarksFor = (id, val) => setRowRemarks((prev) => ({ ...prev, [id]: val }));
+  const isBlouseTab = activeSubType === "Blouse";
+  // Default Mtr per Qty comes from the "Default Mtr" dropdown; typing a different value on a row overrides it.
+  const blouseDefaultMtr = MTR_PRESETS.find((p) => p.value === mtrPreset)?.mtr || 0;
+
+  const cartLine = (id) => cart.find((l) => l.key === String(id));
+  const getRowMtr = (id) => (rowMtr[id] !== undefined ? rowMtr[id] : (cartLine(id)?.mtrPerQty ?? blouseDefaultMtr));
+  const setRowMtrFor = (id, val) => setRowMtr((prev) => ({ ...prev, [id]: val }));
+  const getQty50 = (id) => (rowQty50[id] !== undefined ? rowQty50[id] : (cartLine(id)?.qty50 || 0));
+  const getQty100 = (id) => (rowQty100[id] !== undefined ? rowQty100[id] : (cartLine(id)?.qty100 || 0));
+  const setQty50For = (id, v) => setRowQty50((prev) => ({ ...prev, [id]: Math.max(0, parseInt(v, 10) || 0) }));
+  const setQty100For = (id, v) => setRowQty100((prev) => ({ ...prev, [id]: Math.max(0, parseInt(v, 10) || 0) }));
+
+  // Metres + available cases per 50-pcs / 100-pcs case from Oracle PACKINGSLIP, for the rows on screen.
+  useEffect(() => {
+    if (!products.length || activeSubType === "Blouse" || activeSubType === "Others") return;
+    const need = products.filter((p) => !packing[p.RowKey]);
+    if (!need.length) return;
+    let cancelled = false;
+    API.post("/packing-meters", {
+      items: need.map((p) => ({ rowKey: p.RowKey, id: p.Id, sortNo: p.SortNo, shadeNo: p.ShadeNo || "", name: p.Name || "" })),
+    })
+      .then((res) => { if (!cancelled) setPacking((prev) => ({ ...prev, ...res.data })); })
+      .catch(() => { });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line
+  }, [products, activeSubType]);
+
+  // Blouse: available metres for the rows on screen.
+  useEffect(() => {
+    if (customerMode || !products.length || activeSubType !== "Blouse") return;
+    const need = products.filter((p) => availMtr[p.RowKey] === undefined);
+    if (!need.length) return;
+    let cancelled = false;
+    API.post("/blouse-available", {
+      items: need.map((p) => ({ rowKey: p.RowKey, sortNo: p.SortNo, shadeNo: p.ShadeNo || "" })),
+    })
+      .then((res) => { if (!cancelled) setAvailMtr((prev) => ({ ...prev, ...res.data })); })
+      .catch(() => { });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line
+  }, [products, activeSubType]);
+
+  // Change one type's Tax / CD Flag / Price (e.g. Dhoti) or the order's Delivery Point.
+  const setTypeOpt = (type, patch) => {
+    const cur = getOrderOptions(customerId);
+    saveOrderOptions(customerId, { ...cur, types: { ...cur.types, [type]: { ...cur.types[type], ...patch } } });
+  };
+  const setDeliveryPointOpt = (dp) => saveOrderOptions(customerId, { ...getOrderOptions(customerId), deliveryPoint: dp });
+  // ONE Payment method for the whole order: the chosen code is copied onto every garment type.
+  const setPaymentAll = (code) => {
+    const cur = getOrderOptions(customerId);
+    saveOrderOptions(customerId, {
+      ...cur,
+      types: Object.fromEntries(Object.entries(cur.types).map(([t, v]) => [t, { ...v, paymentMethod: code }])),
+    });
+  };
 
   // "+ Add": alerts if no quantity has been entered for the row.
   const addRowToCart = (product) => {
     if (!customerId) { setError("Select a customer first."); return; }
-    const qty = getRowQty(product.RowKey);
-    if (qty <= 0) {
-      window.alert("Please select at least one product quantity.");
+    let qty, extra;
+    if (isBlouseTab) {
+      qty = getRowQty(product.RowKey);
+      if (qty <= 0) { window.alert("Please select at least one product quantity."); return; }
+      const mtrPer = Number(getRowMtr(product.RowKey)) || 0;
+      if (mtrPer <= 0) { window.alert("Please enter the Mtr per Qty."); return; }
+      extra = { mtrPerQty: mtrPer };   // total = qty × Mtr per Qty (e.g. 2 × 14 = 28 Mtr)
+    } else {
+      const q50 = getQty50(product.RowKey);
+      const q100 = getQty100(product.RowKey);
+      qty = q50 + q100;
+      if (qty <= 0) { window.alert("Please enter a quantity in 50 Pcs and/or 100 Pcs."); return; }
+      const pk = packing[product.RowKey] || {};
+      if (!(pk.mtr50 > 0) && !(pk.mtr100 > 0)) {
+        if (!window.confirm("No case meters were found for this product, so Total Mtr will be 0. Add anyway?")) return;
+      }
+      extra = { qty50: q50, qty100: q100, mtr50: pk.mtr50 || 0, mtr100: pk.mtr100 || 0, packingCode: pk.code || undefined };
+    }
+    // Delivery Point is still required when the customer has any.
+    if (!customerMode && deliveryPoints.length > 0 && !orderOptions.deliveryPoint) {
+      window.alert("Please select the Delivery Point in Customer Information first.");
       return;
     }
-    addToCart(customerId, { product, qty, uom: uomFilter, remarks: getRowRemarks(product.RowKey) });
+    addToCart(customerId, { product, qty, uom: uomFilter, remarks: getRowRemarks(product.RowKey), ...extra });
     setNotice(`Added ${qty} × ${product.Name} to cart.`);
     setJustAddedId(product.RowKey);
     setTimeout(() => setJustAddedId((cur) => (cur === product.RowKey ? null : cur)), 1400);
@@ -398,15 +762,33 @@ export default function ProductSelection() {
     setError("");
     setSavingDraft(true);
     try {
+      // Customer: save into the customer's own Drafts list (/customer/drafts), keeping any Additional Details.
+      if (customerMode) {
+        const sess = getDraftSession() || {};
+        saveCustomerDraft({
+          id: draftId || sess.draftId || undefined,
+          customerName: customer?.shortname || "Customer",
+          requestedDate: sess.requestedDate || "",
+          refNo: sess.refNo || "",
+          remarks: sess.remarks || "",
+          items: cart.map((l) => ({ productId: l.key, code: l.product?.Code, name: l.product?.Name, subType: l.product?.SubType, qty: l.qty, line: l })),
+        });
+        clearCart(customerId);
+        clearDraftSession();
+        setRowQty({});
+        setRowRemarks({});
+        navigate("/customer/drafts");
+        return;
+      }
       const existing = draftId ? getDraft(draftId) : null;
       if (existing) {
-        updateDraft(draftId, { items: cart });
+        updateDraft(draftId, { items: cart, orderOptions });
       } else {
         saveDraft({
           customerId,
           customerName: customer?.shortname,
-          customerCode: customer?.numberid,
-          items: cart,
+          customerCode: customer?.customerCode || "",
+          items: cart, orderOptions,
         });
       }
       clearCart(customerId);
@@ -420,14 +802,36 @@ export default function ProductSelection() {
     }
   };
 
-  // "View Cart & Submit": alerts if nothing has been added to the cart.
   const handleViewCart = () => {
+    // Customer: no Tax / Payment / CD / Price / Delivery Point — just review the cart and send it to the sales officer.
+    if (customerMode) {
+      if (cart.length === 0) { alert("Add at least one product to your cart first."); return; }
+      navigate("/customer/enquiry");
+      return;
+    }
     if (!customerId) { window.alert("Please select a customer first."); return; }
     if (cart.length === 0) {
       window.alert("Please select at least one product.");
       return;
     }
-    navigate(`/end-user/order-cart?customerId=${customerId}${draftId ? `&draftId=${draftId}` : ""}`);
+    // Every garment type in the cart needs a Tax.
+    const missingTax = [...new Set(
+      cart
+        .filter((l) => !orderOptions.types[optionTypeOf(l.product?.SubType)]?.taxTemplate)
+        .map((l) => optionTypeOf(l.product?.SubType))
+    )];
+    if (missingTax.length > 0) {
+      window.alert(`Please select the Tax for ${missingTax.join(", ")} before continuing. Open that tab and choose the Tax in Customer Information.`);
+      return;
+    }
+    // Every garment type in the cart also needs a Payment method.
+    // ONE Payment method for the whole order.
+    const hasPayment = cart.every((l) => orderOptions.types[optionTypeOf(l.product?.SubType)]?.paymentMethod);
+    if (cart.length > 0 && !hasPayment) {
+      window.alert("Please select the Payment method in Customer Information before continuing.");
+      return;
+    }
+    navigate(`/end-user/order-cart?customerId=${customerId}${areaCode && areaCode !== "ALL" ? `&areaCode=${areaCode}` : ""}${draftId ? `&draftId=${draftId}` : ""}`);
   };
 
   const selectedCount = cart.length;
@@ -483,7 +887,8 @@ export default function ProductSelection() {
     tableCardHalf: { background: themeG.card, border: `1px solid ${themeG.border}`, borderRadius: 14, overflow: "hidden", boxShadow: "0 4px 16px rgba(15,33,56,0.06)", flex: "1 1 360px", minWidth: 320 },
     tableScroll: { maxHeight: 420, overflowY: "auto", overflowX: "auto" },
     table: { width: "100%", minWidth: 1040, borderCollapse: "collapse" },
-    th: { textAlign: "center", padding: "12px 16px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#FFFFFF", background: "#1F3A63", borderBottom: `1px solid ${themeG.border}`, position: "sticky", top: 0, zIndex: 1, whiteSpace: "nowrap" },
+    th: { textAlign: "center", padding: "4px 12px", height: 30, lineHeight: 1.2, fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#FFFFFF", background: "#1F3A63", borderBottom: `1px solid ${themeG.border}`, position: "sticky", top: 0, zIndex: 1, whiteSpace: "nowrap" },
+    thHead: { textAlign: "center", padding: "4px 12px", height: 30, lineHeight: 1.2, fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#FFFFFF", background: "#1F3A63", borderBottom: `1px solid ${themeG.border}`, whiteSpace: "nowrap" },
     td: { padding: "12px 16px", fontSize: 13.5, color: themeG.textMain, borderBottom: `1px solid ${themeG.border}`, whiteSpace: "nowrap", textAlign: "center" },
     tdWrap: { padding: "12px 16px", fontSize: 13, color: themeG.textSub, borderBottom: `1px solid ${themeG.border}`, whiteSpace: "normal", width: 300, minWidth: 260, maxWidth: 340, lineHeight: 1.4, textAlign: "center" },
     swatch: (c) => ({ width: 20, height: 20, borderRadius: "50%", background: c, border: "1.5px solid rgba(0,0,0,0.14)", display: "inline-block", verticalAlign: "middle" }),
@@ -501,6 +906,7 @@ export default function ProductSelection() {
     tableShade: { width: "100%", borderCollapse: "collapse", tableLayout: "fixed" },
     thShade: { textAlign: "center", padding: "10px 5px", fontSize: 9.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.02em", color: "#FFFFFF", background: "#1F3A63", borderBottom: `1px solid ${themeG.border}`, position: "sticky", top: 0, zIndex: 1 },
     tdShade: { padding: "8px 5px", fontSize: 12, color: themeG.textMain, borderBottom: `1px solid ${themeG.border}`, textAlign: "center", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+    tdShadeFull: { padding: "8px 5px", fontSize: 12, color: themeG.textMain, borderBottom: `1px solid ${themeG.border}`, textAlign: "center", whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.25 },
     tableScrollShade: { maxHeight: 380, overflowY: "auto", overflowX: "hidden" },
     qtyBoxShade: { display: "flex", alignItems: "center", justifyContent: "center", gap: 3 },
     qtyBtnShade: { width: 20, height: 20, borderRadius: 6, border: `1px solid ${themeG.border}`, background: themeG.bg, color: themeG.textMain, fontSize: 12, fontWeight: 700, cursor: "pointer", flexShrink: 0 },
@@ -551,22 +957,26 @@ export default function ProductSelection() {
       <div style={S.tableScrollShade} ref={scrollRef} onScroll={onScroll}>
         <table style={S.tableShade}>
           <colgroup>
-            <col style={{ width: "6%" }} />   {/* S.No */}
-            <col style={{ width: "10%" }} />  {/* Sort No */}
-            <col style={{ width: "11%" }} />  {/* Shade */}
-            <col style={{ width: "24%" }} />  {/* Product Name */}
-            <col style={{ width: "8%" }} />   {/* UOM */}
-            <col style={{ width: "16%" }} />  {/* Quantity */}
-            <col style={{ width: "12%" }} />  {/* Remarks */}
-            <col style={{ width: "13%" }} />  {/* Actions */}
+            <col style={{ width: "6%" }} />
+            <col style={{ width: "7%" }} />
+            <col style={{ width: "14%" }} />
+            <col style={{ width: "8%" }} />
+            <col style={{ width: "8%" }} />
+            {!customerMode && <col style={{ width: "9%" }} />}
+            <col style={{ width: "8%" }} />
+            <col style={{ width: "16%" }} />
+            <col style={{ width: "13%" }} />
+            <col style={{ width: "11%" }} />
           </colgroup>
           <thead>
             <tr>
               <th style={S.thShade}>S.No</th>
-              <th style={S.thShade}>Sort No</th>
+              <th style={S.thShade}>Short No</th>
               <th style={S.thShade}>{shadeOrBorderLabel(activeSubType)}</th>
               <th style={S.thShade}>Product Name</th>
               <th style={S.thShade}>UOM</th>
+              {!customerMode && <th style={S.thShade}>Available Mtr</th>}
+              <th style={S.thShade}>Mtr Per Qty</th>
               <th style={S.thShade}>Quantity</th>
               <th style={S.thShade}>Remarks</th>
               <th style={S.thShade}>Actions</th>
@@ -580,7 +990,7 @@ export default function ProductSelection() {
                 <tr key={p.RowKey}>
                   <td style={S.tdShade}>{i + 1}</td>
                   <td style={S.tdShade}>{sortNoFor(p)}</td>
-                  <td style={S.tdShade}><span style={S.shadeNo}>{dummyShadeNo(p, i)}</span></td>
+                  <td style={S.tdShadeFull}><span style={S.shadeNo}>{dummyShadeNo(p, i)}</span></td>
                   <td
                     style={{ ...S.tdShade, cursor: "default" }}
                     onMouseEnter={(e) => showNameTip(e, p.Name)}
@@ -589,6 +999,16 @@ export default function ProductSelection() {
                     {p.Name}
                   </td>
                   <td style={S.tdShade}>{uomLabel(uomFilter)}</td>
+                  {!customerMode && <td style={S.tdShade}>{availMtr[p.RowKey] ?? "—"}</td>}
+                  <td style={S.tdShade}>
+                    <input
+                      style={{ ...S.qtyInputShade, width: "100%", maxWidth: 46, boxSizing: "border-box" }}
+                      type="text"
+                      inputMode="decimal"
+                      value={getRowMtr(p.RowKey)}
+                      onChange={(e) => setRowMtrFor(p.RowKey, e.target.value.replace(/[^\d.]/g, ""))}
+                    />
+                  </td>
                   <td style={S.tdShade}>
                     <div style={S.qtyBoxShade}>
                       <button style={S.qtyBtnShade} onClick={() => setRowQtyFor(p, qty - 1)}>−</button>
@@ -631,18 +1051,28 @@ export default function ProductSelection() {
   // Single, unsplit table — used for every Sub-type EXCEPT Blouse.
   const renderSingleTable = (rows) => (
     <div style={S.tableCard}>
-      <div style={S.tableScroll} onScroll={hideNameTip}>
-        <table style={{ ...S.table, width: "100%" }}>
-          <thead>
+      <div ref={singleScrollRef} style={S.tableScroll} onScroll={hideNameTip}>
+        <table style={{ ...S.table, width: "100%", borderCollapse: "separate", borderSpacing: 0 }}>
+          {/* The whole header sticks as ONE block, so both rows always stay together. */}
+          <thead style={{ position: "sticky", top: 0, zIndex: 3 }}>
             <tr>
-              <th style={S.th}>S.No</th>
-              <th style={S.th}>Sort No</th>
-              <th style={S.th}>{shadeOrBorderLabel(activeSubType)}</th>
-              <th style={S.th}>Product Name</th>
-              <th style={S.th}>UOM</th>
-              <th style={S.th}>Quantity</th>
-              <th style={S.th}>Remarks</th>
-              <th style={S.th}>Actions</th>
+              <th style={S.thHead} rowSpan={2}>S.No</th>
+              <th style={S.thHead} rowSpan={2}>Short No</th>
+              <th style={S.thHead} rowSpan={2}>{shadeOrBorderLabel(activeSubType)}</th>
+              <th style={S.thHead} rowSpan={2}>Product Name</th>
+              <th style={S.thHead} rowSpan={2}>UOM</th>
+              {!customerMode && <th style={S.thHead} colSpan={2}>Available Qty</th>}
+              <th style={S.thHead} colSpan={2}>Requested Qty</th>
+              <th style={S.thHead} rowSpan={2}>Remarks</th>
+              <th style={S.thHead} rowSpan={2}>Actions</th>
+            </tr>
+            <tr>
+              {!customerMode && (<>
+                <th style={S.thHead}>50 Pcs</th>
+                <th style={S.thHead}>100 Pcs</th>
+              </>)}
+              <th style={S.thHead}>50 Pcs</th>
+              <th style={S.thHead}>100 Pcs</th>
             </tr>
           </thead>
           <tbody>
@@ -662,21 +1092,38 @@ export default function ProductSelection() {
                     {p.Name}
                   </td>
                   <td style={S.td}>{uomLabel(uomFilter)}</td>
-                  <td style={S.td}>
-                    <div style={S.qtyBox}>
-                      <button style={S.qtyBtn} onClick={() => setRowQtyFor(p, qty - 1)}>−</button>
-                      <input
-                        style={S.qtyInput}
-                        type="number"
-                        min={0}
-                        max={p.Quantity ?? undefined}
-                        placeholder="0"
-                        value={qty === 0 ? "" : qty}
-                        onChange={(e) => setRowQtyFor(p, parseInt(e.target.value, 10) || 0)}
-                      />
-                      <button style={S.qtyBtn} onClick={() => setRowQtyFor(p, qty + 1)}>+</button>
-                    </div>
-                  </td>
+                  {!customerMode && <td style={S.td}>{packing[p.RowKey]?.avail50 ?? "—"}</td>}
+                  {!customerMode && <td style={S.td}>{packing[p.RowKey]?.avail100 ?? "—"}</td>}
+                  {(() => {
+                    {/* <td style={S.td}>{uomLabel(uomFilter)}</td>
+                  <td style={S.td} colSpan={2}>{p.RowKey} | {Object.keys(packing).length}</td>
+                  {(() => { */}
+                    const pk = packing[p.RowKey] || {};
+                    const q50 = getQty50(p.RowKey);
+                    const q100 = getQty100(p.RowKey);
+                    return (
+                      <>
+                        <td style={S.td}>
+                          <div style={S.qtyBox}>
+                            <button style={S.qtyBtn} onClick={() => setQty50For(p.RowKey, q50 - 1)}>−</button>
+                            <input style={{ ...S.qtyInput, width: 56 }} type="number" min={0} placeholder="0"
+                              value={q50 === 0 ? "" : q50} onChange={(e) => setQty50For(p.RowKey, e.target.value)} />
+                            <button style={S.qtyBtn} onClick={() => setQty50For(p.RowKey, q50 + 1)}>+</button>
+                          </div>
+                          <p style={S.inCartNote}>{pk.mtr50 ? `${pk.source === "name" ? "~" : ""}${pk.mtr50} Mtr / case` : ""}</p>
+                        </td>
+                        <td style={S.td}>
+                          <div style={S.qtyBox}>
+                            <button style={S.qtyBtn} onClick={() => setQty100For(p.RowKey, q100 - 1)}>−</button>
+                            <input style={{ ...S.qtyInput, width: 56 }} type="number" min={0} placeholder="0"
+                              value={q100 === 0 ? "" : q100} onChange={(e) => setQty100For(p.RowKey, e.target.value)} />
+                            <button style={S.qtyBtn} onClick={() => setQty100For(p.RowKey, q100 + 1)}>+</button>
+                          </div>
+                          <p style={S.inCartNote}>{pk.mtr100 ? `${pk.source === "name" ? "~" : ""}${pk.mtr100} Mtr / case` : ""}</p>
+                        </td>
+                      </>
+                    );
+                  })()}
                   <td style={S.td}>
                     <input
                       type="text"
@@ -703,27 +1150,54 @@ export default function ProductSelection() {
 
   if (loading) {
     return (
-      <EndUserLayout>
+      <Shell>
         <div style={{ padding: 40, textAlign: "center", color: themeG.textSub, fontSize: 13 }}>Loading…</div>
-      </EndUserLayout>
+      </Shell>
     );
   }
 
   return (
-    <EndUserLayout>
+    <Shell>
       <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
       <div style={{ maxWidth: "100%", overflowX: "hidden", boxSizing: "border-box" }}>
 
         {/* Select Customer + Customer Information */}
         <div style={S.pickerCard}>
-          <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 16, flexWrap: "wrap" }}>
             <p style={{ ...S.infoTitle, margin: 0 }}>👤 Customer Information</p>
-            <select style={{ ...S.pickerSelect, maxWidth: 260, padding: "8px 11px", fontSize: 13 }} value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
-              <option value="">Choose a customer in your area…</option>
-              {customers.map((c) => (
-                <option key={c.numberid} value={c.numberid}>{c.shortname}</option>
-              ))}
-            </select>
+            {!customerMode && (<>
+
+              <div style={{ width: 280 }}>
+                <SearchSelect
+                  inputStyle={{ ...S.pickerSelect, maxWidth: "none", padding: "8px 11px", fontSize: 13, boxSizing: "border-box" }}
+                  menuStyle={S.comboMenu}
+                  itemStyle={S.comboItem}
+                  emptyStyle={S.comboEmpty}
+                  placeholder="🔍 Search area code / name…"
+                  // options={[
+                  //   ...(areas.length > 1 ? [{ value: "ALL", label: "All Areas" }] : []),
+                  //   ...areas.map((a) => ({ value: a.code, label: a.name ? `${a.code} - ${a.name}` : a.code })),
+                  // ]}
+                  options={areas.map((a) => ({ value: a.code, label: a.name ? `${a.code} - ${a.name}` : a.code }))}
+                  value={areaCode}
+                  onChange={setAreaCode}
+                />
+              </div>
+
+              <div style={{ width: 280 }}>
+                <SearchSelect
+                  inputStyle={{ ...S.pickerSelect, maxWidth: "none", padding: "8px 11px", fontSize: 13, boxSizing: "border-box" }}
+                  menuStyle={S.comboMenu}
+                  itemStyle={S.comboItem}
+                  emptyStyle={S.comboEmpty}
+                  disabled={!areaCode && !customerId}
+                  placeholder={!areaCode && !customerId ? "Choose an area code first…" : customersLoading ? "Loading customers…" : "🔍 Search customer code / name…"}
+                  options={customers.map((c) => ({ value: c.numberid, label: c.customerCode ? `${c.customerCode}-${c.shortname}` : c.shortname }))}
+                  value={customerId}
+                  onChange={setCustomerId}
+                />
+              </div>
+            </>)}
           </div>
 
           <div style={S.infoGrid}>
@@ -733,7 +1207,7 @@ export default function ProductSelection() {
             </div>
             <div>
               <p style={S.infoLabel}>Customer Code</p>
-              <p style={S.infoValue}>{customer?.numberid || "—"}</p>
+              <p style={S.infoValue}>{customer?.customerCode || "—"}</p>
             </div>
             <div>
               <p style={S.infoLabel}>Mobile Number</p>
@@ -744,22 +1218,97 @@ export default function ProductSelection() {
               <p style={S.infoValue}>{customer?.emailaddress || "—"}</p>
             </div>
             <div>
-              <p style={S.infoLabel}>Tax No</p>
+              <p style={S.infoLabel}>GST No</p>
               <p style={S.infoValue}>{customer?.taxregistrationnumber || "—"}</p>
             </div>
             <div>
               <p style={S.infoLabel}>Area / Region</p>
               <p style={S.infoValue}>{customer?.town ? `${customer.town} — ${customer.district || ""}` : "—"}</p>
             </div>
-            <div>
-              <p style={S.infoLabel}>Sales Officer Name</p>
-              <p style={S.infoValue}>{customerId ? (user.name || "—") : "—"}</p>
-            </div>
+            {!customerMode && (
+              <div>
+                <p style={S.infoLabel}>Sales Officer Name</p>
+                <p style={S.infoValue}>{customerId ? (user.name || "—") : "—"}</p>
+              </div>
+            )}
             <div>
               <p style={S.infoLabel}>Date</p>
               <p style={S.infoValue}>{customerId ? formatDate(new Date()) : "—"}</p>
             </div>
           </div>
+          {/* Tax / CD Flag / Price — a separate choice for each garment type; ONE Delivery Point for the whole order. */}
+          {/* Tax / CD Flag / Price — a separate choice for each garment type; ONE Payment and ONE Delivery Point for the whole order. */}
+          {customerId && !customerMode && (() => {
+            const type = OPTION_TYPES.find((t) => t === activeType); // "Others" has none
+            const o = type ? orderOptions.types[type] : null;
+            const sel = { ...S.pickerSelect, maxWidth: "none", padding: "8px 11px", fontSize: 13 };
+            const chosen = Object.values(orderOptions.types).map((v) => v.paymentMethod).filter(Boolean);
+            const orderPayment = orderOptions.types[activeType]?.paymentMethod || chosen[0] || "";
+
+            return (
+              <div style={{ marginTop: 18, paddingTop: 16, borderTop: `1px solid ${themeG.border}`, overflowX: "auto" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(150px, 1fr))", gap: 12, alignItems: "start" }}>
+
+                  {/* 1. Tax */}
+                  <div>
+                    <p style={S.infoLabel}>Tax <span style={{ color: BRAND.red }}>*</span></p>
+                    {o ? (
+                      <select style={sel} value={o.taxTemplate} title={taxRemark(o.taxTemplate)} onChange={(e) => setTypeOpt(type, { taxTemplate: e.target.value })}>
+                        <option value="">Select Tax</option>
+                        {TAX_TEMPLATES.map((t) => <option key={t.code} value={t.code}>{`${t.code} - ${t.remark}`}</option>)}
+                      </select>
+                    ) : <span style={S.infoValue}>-</span>}
+                  </div>
+
+                  {/* 2. Payment (one for the whole order) */}
+                  <div>
+                    <p style={S.infoLabel}>Payment <span style={{ color: BRAND.red }}>*</span></p>
+                    <select style={sel} value={orderPayment} title={paymentRemark(orderPayment)} onChange={(e) => setPaymentAll(e.target.value)}>
+                      <option value="">Select Payment</option>
+                      {PAYMENT_METHODS.map((p) => <option key={p.code} value={p.code}>{`${p.code} - ${p.remark}`}</option>)}
+                    </select>
+                  </div>
+
+                  {/* 3. CD Flag */}
+                  <div>
+                    <p style={S.infoLabel}>CD Flag</p>
+                    {o ? (
+                      <select style={sel} value={o.cdFlag} onChange={(e) => setTypeOpt(type, { cdFlag: e.target.value })}>
+                        <option value="No">No</option>
+                        <option value="Yes">Yes</option>
+                      </select>
+                    ) : <span style={S.infoValue}>-</span>}
+                  </div>
+
+                  {/* 4. Price */}
+                  <div>
+                    <p style={S.infoLabel}>Price</p>
+                    {o ? (
+                      <select style={sel} value={o.priceListCode} onChange={(e) => setTypeOpt(type, { priceListCode: e.target.value })}>
+                        {priceOptions.map((p) => <option key={p} value={p}>{p}</option>)}
+                      </select>
+                    ) : <span style={S.infoValue}>-</span>}
+                  </div>
+
+                  {/* 5. Delivery Point */}
+                  <div>
+                    <p style={S.infoLabel}>Delivery Point {deliveryPoints.length > 0 && <span style={{ color: BRAND.red }}>*</span>}</p>
+                    {!optionsLoaded ? (
+                      <span style={{ fontSize: 13, color: themeG.textSub }}>Loading…</span>
+                    ) : deliveryPoints.length === 0 ? (
+                      <span style={S.infoValue}>-</span>
+                    ) : (
+                      <select style={sel} value={orderOptions.deliveryPoint} title={orderOptions.deliveryPoint} onChange={(e) => setDeliveryPointOpt(e.target.value)}>
+                        <option value="">Select Delivery Point</option>
+                        {deliveryPoints.map((dp) => <option key={dp} value={dp}>{dp}</option>)}
+                      </select>
+                    )}
+                  </div>
+
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         {error && (
@@ -798,27 +1347,42 @@ export default function ProductSelection() {
                     <label style={S.filterLabel}>Product Category</label>
                     <input
                       style={S.filterInput}
-                      placeholder={`Search or choose a ${activeSubType || activeType} product…`}
+                      autoComplete="off"
+                      placeholder={`Choose a ${activeSubType || activeType} product or type a name…`}
                       value={nameQuery}
                       onFocus={() => setNameMenuOpen(true)}
-                      onChange={(e) => { setNameQuery(e.target.value); setNameMenuOpen(true); }}
+                      onChange={(e) => { setNameQuery(e.target.value); setNameSel(null); setNameMenuOpen(true); }}
                     />
-                    {nameMenuOpen && (
-                      <div style={S.comboMenu}>
-                        {suggestionNames.length === 0 ? (
-                          <div style={S.comboEmpty}>No product name matches "{nameQuery}".</div>
-                        ) : (
-                          suggestionNames.map((n) => (
-                            <div key={n} style={S.comboItem} onMouseDown={() => { setNameQuery(n); setNameMenuOpen(false); }}>
-                              {n}
-                            </div>
-                          ))
+                    {showNameMenu && (
+                      <div style={{ ...S.comboMenu, maxHeight: 340 }}>
+                        {(nameSel || !nameQuery.trim()) && (
+                          <div
+                            style={{ ...S.comboItem, fontWeight: 700, background: !nameSel ? themeG.bg : "transparent" }}
+                            onMouseDown={() => pickName(null)}
+                          >
+                            All {activeSubType || activeType} products
+                          </div>
                         )}
+                        {nameOptions.map((o, i) => (
+                          <Fragment key={o.label}>
+                            {o.group && o.group !== nameOptions[i - 1]?.group && (
+                              <div style={{ padding: "7px 14px 3px", fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: themeG.textSub }}>
+                                {o.group}
+                              </div>
+                            )}
+                            <div
+                              style={{ ...S.comboItem, background: nameSel?.label === o.label ? themeG.bg : "transparent" }}
+                              onMouseDown={() => pickName(o)}
+                            >
+                              {o.label}
+                            </div>
+                          </Fragment>
+                        ))}
                       </div>
                     )}
                   </div>
                   <div style={S.filterCol}>
-                    <label style={S.filterLabel}>Search Sort No / Shade</label>
+                    <label style={S.filterLabel}>Search Short No / Shade</label>
                     <SuggestInput
                       inputStyle={S.filterInput}
                       menuStyle={S.comboMenu}
@@ -827,8 +1391,23 @@ export default function ProductSelection() {
                       value={secondaryQuery}
                       onChange={setSecondaryQuery}
                       options={sortShadeOptions}
+                      maxItems={2000}
                     />
                   </div>
+                  {isBlouseTab && (
+                    <div style={S.filterColNarrow}>
+                      <label style={S.filterLabel}>Default Mtr</label>
+                      <select
+                        style={S.filterSelect}
+                        value={mtrPreset}
+                        onChange={(e) => setMtrPreset(e.target.value)}
+                      >
+                        {MTR_PRESETS.filter((p) => p.type === "Blouse").map((p) => (
+                          <option key={p.value} value={p.value}>{p.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <div style={S.filterColNarrow}>
                     <label style={S.filterLabel}>UOM</label>
                     <select style={S.filterSelect} value={uomFilter} onChange={(e) => setUomFilter(e.target.value)}>
@@ -905,7 +1484,7 @@ export default function ProductSelection() {
               </div>
 
               <div style={S.actionsRow}>
-                <button style={S.draftsBtn} onClick={() => navigate("/end-user/drafts")}>📑 My Drafts</button>
+                <button style={S.draftsBtn} onClick={() => { clearDraftSession(); navigate(customerMode ? "/customer/drafts" : "/end-user/drafts"); }}>📑 My Drafts</button>
                 <button style={S.saveDraftBtn} disabled={savingDraft} onClick={handleSaveDraft}>
                   {savingDraft ? "Saving…" : "💾 Save as Draft"}
                 </button>
@@ -924,6 +1503,6 @@ export default function ProductSelection() {
           </div>
         )}
       </div>
-    </EndUserLayout>
+    </Shell>
   );
 }

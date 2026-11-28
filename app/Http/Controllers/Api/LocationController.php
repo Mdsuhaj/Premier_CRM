@@ -18,8 +18,8 @@ class LocationController extends Controller
 
     /**
      * GET /api/locations/districts
-     * Returns the full list of TN districts (used by System Admin when
-     * assigning a District to an Admin).
+     * Returns the full list of TN districts (used by Approver when
+     * assigning a District to a Checker).
      */
     public function allTaluks()
     {
@@ -41,8 +41,8 @@ class LocationController extends Controller
     /**
      * GET /api/locations/taluks?district=Madurai
      * GET /api/locations/taluks?district[]=Madurai&district[]=Theni
-     * Returns taluks for one or more districts (used by an Admin when
-     * assigning Taluk(s) to an End User — an admin assigned to multiple
+     * Returns taluks for one or more districts (used by a Checker when
+     * assigning Taluk(s) to a Maker — an admin assigned to multiple
      * districts gets the combined taluk list).
      */
     public function taluks(Request $request)

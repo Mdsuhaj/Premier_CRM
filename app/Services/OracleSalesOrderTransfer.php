@@ -6,6 +6,7 @@ use App\Models\Product;
 use App\Models\SaleOrderHeader;
 use App\Models\SaleOrderLine;
 use App\Models\User;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -52,6 +53,10 @@ class OracleSalesOrderTransfer
     /** @var array<int,?string> per-request cache of Oracle PRODUCT.BASEPRIMARYUNITCODE, keyed by CrmProductId */
     private array $baseUnitCodeCache = [];
     private ?string $partnerFailure = null;
+    /** @var array<string,int> per-request last-used IMPORTAUTOCOUNTER per Oracle table */
+    private array $counterCache = [];
+    /** @var array<int,array> per-request resolved ORDERPARTNER per customer */
+    private array $partnerCache = [];
 
     /**
      * Every DATE column on each real Oracle table (confirmed against the
@@ -127,11 +132,16 @@ class OracleSalesOrderTransfer
         $columns = app(SaleOrderService::class)->exportColumns(SaleOrderHeader::class);
         $row = $this->castDates($header->only($columns), self::HEADER_DATE_COLUMNS);
 
-        // Price (TLODOM/DOMESTIC), picked on Marketing Review, goes to the
-        // real Oracle header's MARKETCODE.
+        // // Price (TLODOM/DOMESTIC), picked on Marketing Review, goes to the
+        // // real Oracle header's MARKETCODE.
+        // if (!empty($header->CrmPriceListCode)) {
+        //     $row['MARKETCODE'] = $header->CrmPriceListCode;
+        // }
+
         if (!empty($header->CrmPriceListCode)) {
-            $row['MARKETCODE'] = $header->CrmPriceListCode;
+            $row['MARKETCODE'] = $this->toMarketCode($header->CrmPriceListCode);
         }
+
         // ── Fill NOT NULL delivery point fields from Oracle ORDERPARTNER ──
         $partner = $this->resolveOrderPartner($line);
         if ($partner === null) {
@@ -156,7 +166,7 @@ class OracleSalesOrderTransfer
         }
 
         // IMPCREATIONUSER on the Oracle row must read as whichever System
-        // Admin actually clicked "Transfer to ERP" — not the End
+        // Checker actually clicked "Transfer to ERP" — not the End
         // User/Customer who originally placed the order (that name was
         // only ever right for the local staging row at order-placement
         // time). Falls back to whatever was already staged if no acting
@@ -182,6 +192,12 @@ class OracleSalesOrderTransfer
             'CrmOracleImportCounter' => $counter,
             'CrmOracleRelatedDependentId' => $dependentId,
         ];
+
+        // Keep the local header's price code identical to what Oracle now has.
+        if (!empty($header->CrmPriceListCode)) {
+            $headerUpdate['CrmPriceListCode'] = $this->toMarketCode($header->CrmPriceListCode);
+        }
+
         // Mirror the same name onto our OWN local sale_order_header row,
         // so it matches what Oracle now has — not just the Oracle insert.
         if ($creationUser !== null) {
@@ -191,6 +207,7 @@ class OracleSalesOrderTransfer
 
         return ['success' => true, 'message' => 'Header sent to ERP.'];
     }
+
     private function resolveOrderPartner(SaleOrderLine $line): ?array
     {
         $customerId = $line->CrmCustomerId;
@@ -203,49 +220,102 @@ class OracleSalesOrderTransfer
             return null;
         }
 
+        if (isset($this->partnerCache[$customer->Id])) {
+            return $this->partnerCache[$customer->Id];
+        }
+
         $conn = DB::connection('oracle');
 
         try {
-            // Real column names of ORDERPARTNER (don't assume them)
-            $cols = collect($conn->select("SELECT COLUMN_NAME AS cname FROM ALL_TAB_COLUMNS WHERE TABLE_NAME = 'ORDERPARTNER'"))
-                ->map(function ($r) {
-                    $a = array_change_key_case((array) $r, CASE_UPPER);
-                    return strtoupper(trim((string) ($a['CNAME'] ?? '')));
-                })
-                ->filter()->unique()->values()->all();
+            // Column list of ORDERPARTNER rarely changes: cache it for a day.
+            $cols = Cache::remember('oracle_orderpartner_cols', 86400, function () use ($conn) {
+                return collect($conn->select("SELECT COLUMN_NAME AS cname FROM ALL_TAB_COLUMNS WHERE TABLE_NAME = 'ORDERPARTNER'"))
+                    ->map(function ($r) {
+                        $a = array_change_key_case((array) $r, CASE_UPPER);
+                        return strtoupper(trim((string) ($a['CNAME'] ?? '')));
+                    })
+                    ->filter()->unique()->values()->all();
+            });
 
             $keyCols = array_values(array_filter($cols, fn($c) => preg_match('/(NUMBERID|SUPPLIERCODE|PARTNERCODE)$/', $c)));
             if (!in_array('DELIVERYPOINTUNIQUEID', $cols, true) || empty($keyCols)) {
+                Cache::forget('oracle_orderpartner_cols');
                 $this->partnerFailure = 'Unexpected ORDERPARTNER layout. Columns: ' . implode(',', $cols);
                 Log::warning('OracleSalesOrderTransfer: unexpected ORDERPARTNER layout', ['cols' => $cols]);
                 return null;
             }
 
-            // ── Candidate identifiers for this customer ──
-            
-            $cands = [];
+            // Tries each candidate against each key column; returns the partner or null.
+            $tryMatch = function (array $cands) use ($conn, $keyCols, $customer) {
+                foreach ($cands as $cand) {
+                    foreach ($keyCols as $col) {
+                        $rows = $conn->table('ORDERPARTNER')
+                            ->whereRaw("TRIM(TO_CHAR({$col})) = ?", [$cand])
+                            ->whereNotNull('DELIVERYPOINTUNIQUEID')
+                            ->get();
+
+                        foreach ($rows as $r) {
+                            $a = array_change_key_case((array) $r, CASE_UPPER);
+                            if (isset($a['CUSTOMERSUPPLIERTYPE']) && trim((string) $a['CUSTOMERSUPPLIERTYPE']) !== '1') {
+                                continue; // customers only
+                            }
+
+                            $partnerNo = trim((string) ($a['ORDERBUSINESSPARTNERNUMBERID'] ?? $cand));
+                            $custCode = trim((string) ($a['CUSTOMERSUPPLIERCODE'] ?? '')) ?: $cand;
+                            $dpCode = trim((string) ($a['DELIVERYPOINTCODE'] ?? ''));
+
+                            // Remember the link so board() and later transfers use it too
+                            if (trim((string) $customer->OracleId) === '') {
+                                \App\Models\Customer::where('Id', $customer->Id)->update(['OracleId' => $partnerNo]);
+                            }
+                            Log::info('OracleSalesOrderTransfer: matched ORDERPARTNER', [
+                                'customerId' => $customer->Id,
+                                'via' => "{$col}={$cand}",
+                                'partnerNo' => $partnerNo,
+                            ]);
+
+                            return [
+                                'uniqueId' => trim((string) $a['DELIVERYPOINTUNIQUEID']),
+                                'code' => $dpCode !== '' ? $dpCode : null,
+                                'customerCode' => $custCode,
+                            ];
+                        }
+                    }
+                }
+                return null;
+            };
+
+            // ── 1) FAST PATH: the customer's own OracleId / Code ──
+            $fast = [];
             foreach ([$customer->OracleId, $customer->Code] as $v) {
                 $v = trim((string) $v);
                 if ($v !== '') {
-                    $cands[] = $v;
+                    $fast[] = $v;
                 }
             }
+            $fast = array_values(array_unique($fast));
+            if ($hit = $tryMatch($fast)) {
+                return $this->partnerCache[$customer->Id] = $hit;
+            }
 
-                        // Business partner master: match by short name or legal name -> NUMBERID
+            // ── 2) SLOW PATH: only if the fast path found nothing ──
+            $slow = [];
+
+            // Business partner master: match by short name or legal name -> NUMBERID
             try {
                 $nm = mb_strtoupper(trim((string) $customer->Name));
                 if ($nm !== '') {
                     $bps = $conn->table('BUSINESSPARTNER')
                         ->where(function ($q) use ($nm) {
                             $q->whereRaw('UPPER(TRIM(SHORTNAME)) = ?', [$nm])
-                              ->orWhereRaw('UPPER(TRIM(LEGALNAME1)) = ?', [$nm]);
+                                ->orWhereRaw('UPPER(TRIM(LEGALNAME1)) = ?', [$nm]);
                         })
                         ->get();
                     foreach ($bps as $r) {
                         $a = array_change_key_case((array) $r, CASE_UPPER);
                         $v = trim((string) ($a['NUMBERID'] ?? ''));
                         if ($v !== '') {
-                            $cands[] = $v;
+                            $slow[] = $v;
                         }
                     }
                 }
@@ -270,56 +340,23 @@ class OracleSalesOrderTransfer
                         if ($v !== null && is_scalar($v) && preg_match('/(CODE|ID|NUMBER)/', $k)) {
                             $v = trim((string) $v);
                             if ($v !== '' && strlen($v) <= 30) {
-                                $cands[] = $v;
+                                $slow[] = $v;
                             }
                         }
                     }
                 }
             }
-            $cands = array_values(array_unique($cands));
-
-            // ── Try every candidate against every key column ──
-            foreach ($cands as $cand) {
-                foreach ($keyCols as $col) {
-                    $rows = $conn->table('ORDERPARTNER')
-                        ->whereRaw("TRIM(TO_CHAR({$col})) = ?", [$cand])
-                        ->whereNotNull('DELIVERYPOINTUNIQUEID')
-                        ->get();
-
-                    foreach ($rows as $r) {
-                        $a = array_change_key_case((array) $r, CASE_UPPER);
-                        if (isset($a['CUSTOMERSUPPLIERTYPE']) && trim((string) $a['CUSTOMERSUPPLIERTYPE']) !== '1') {
-                            continue; // customers only
-                        }
-
-                        $partnerNo = trim((string) ($a['ORDERBUSINESSPARTNERNUMBERID'] ?? $cand));
-                        $custCode = trim((string) ($a['CUSTOMERSUPPLIERCODE'] ?? '')) ?: $cand;
-                        $dpCode = trim((string) ($a['DELIVERYPOINTCODE'] ?? ''));
-
-                        // Remember the link so board() and later transfers use it too
-                        if (trim((string) $customer->OracleId) === '') {
-                            \App\Models\Customer::where('Id', $customer->Id)->update(['OracleId' => $partnerNo]);
-                        }
-                        Log::info('OracleSalesOrderTransfer: matched ORDERPARTNER', [
-                            'customerId' => $customer->Id,
-                            'via' => "{$col}={$cand}",
-                            'partnerNo' => $partnerNo,
-                        ]);
-
-                        return [
-                            'uniqueId' => trim((string) $a['DELIVERYPOINTUNIQUEID']),
-                            'code' => $dpCode !== '' ? $dpCode : null,
-                            'customerCode' => $custCode,
-                        ];
-                    }
-                }
+            $slow = array_values(array_diff(array_unique($slow), $fast)); // don't retry what the fast path already tried
+            if ($hit = $tryMatch($slow)) {
+                return $this->partnerCache[$customer->Id] = $hit;
             }
 
-            $this->partnerFailure = 'No ORDERPARTNER match. Tried: [' . implode(', ', $cands) . '] on columns: ' . implode(',', $keyCols);
+            $tried = array_merge($fast, $slow);
+            $this->partnerFailure = 'No ORDERPARTNER match. Tried: [' . implode(', ', $tried) . '] on columns: ' . implode(',', $keyCols);
             Log::warning('OracleSalesOrderTransfer: no ORDERPARTNER match', [
                 'customerId' => $customer->Id,
                 'name' => $customer->Name,
-                'tried' => $cands,
+                'tried' => $tried,
                 'keyCols' => $keyCols,
             ]);
             return null;
@@ -361,7 +398,7 @@ class OracleSalesOrderTransfer
         }
 
         // Same IMPCREATIONUSER override as transferHeader() — the System
-        // Admin who clicked Transfer to ERP, not whoever placed the order.
+        // Checker who clicked Transfer to ERP, not whoever placed the order.
         $creationUser = $actingUser && $actingUser->name ? mb_substr($actingUser->name, 0, 50) : null;
         if ($creationUser !== null) {
             $row['IMPCREATIONUSER'] = $creationUser;
@@ -410,6 +447,8 @@ class OracleSalesOrderTransfer
             'BASEPRIMARYUOMCODE' => $uom,
             'USERPRIMARYQUANTITY' => $quantity,
             'BASEPRIMARYQUANTITY' => $quantity,
+            'ORIGINALUSERPRIMARYQUANTITY' => $quantity,
+            'PRICEUNITOFMEASURECODE' => $uom,
             'PRICELISTCODE' => $line->CrmPriceListCode ?: null,
         ];
     }
@@ -517,6 +556,7 @@ class OracleSalesOrderTransfer
                 return [$counter, $dependentId];
             } catch (Throwable $e) {
                 if ($this->isDuplicateKey($e) && $attempt < self::MAX_ATTEMPTS) {
+                    unset($this->counterCache[$table]); // re-read Oracle's real MAX on retry
                     Log::warning("OracleSalesOrderTransfer: duplicate key on {$table}, retrying with a new number.", [
                         'attempt' => $attempt,
                         'counter' => $counter,
@@ -532,8 +572,13 @@ class OracleSalesOrderTransfer
 
     private function nextCounter(string $table): int
     {
-        $max = (int) DB::connection('oracle')->table($table)->max('IMPORTAUTOCOUNTER');
-        return $max + 1;
+        // Read Oracle's MAX once per request, then count up locally.
+        // IMPORTAUTOCOUNTER is the primary key, so a clash is still caught by
+        // Oracle (ORA-00001) and handled by the retry above.
+        if (!isset($this->counterCache[$table])) {
+            $this->counterCache[$table] = (int) DB::connection('oracle')->table($table)->max('IMPORTAUTOCOUNTER');
+        }
+        return ++$this->counterCache[$table];
     }
 
     /**
@@ -577,5 +622,18 @@ class OracleSalesOrderTransfer
         }
         $sent = (float) $line->CrmErpSentQty;
         return [$total, max(0.0, $total - $sent)];
+    }
+
+    /**
+     * Oracle MARKETCODE must read "Domestic", not "DOMESTIC".
+     * Only DOMESTIC is converted; other codes (e.g. TLODOM) are sent as they are.
+     */
+    private function toMarketCode(?string $code): ?string
+    {
+        $c = trim((string) $code);
+        if ($c === '') {
+            return null;
+        }
+        return strcasecmp($c, 'DOMESTIC') === 0 ? 'Domestic' : $c;
     }
 }

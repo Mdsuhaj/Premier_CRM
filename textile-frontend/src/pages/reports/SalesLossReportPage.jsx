@@ -4,7 +4,7 @@
 // rejected / sale-loss orders, filterable by product, with a grand total row.
 //
 // - Only real orders from /orders are used (no dummy/demo rows).
-// - Sort No is taken from the start of the product name
+// - Short No is taken from the start of the product name
 //   (e.g. "1155 - Lovely Lady NORMAL BLACK" -> 1155). If the name doesn't
 //   start with a number, it falls back to the saved SortNo.
 // - Shade No comes from the order's saved ShadeNo / the product's ShadeNo.
@@ -25,7 +25,7 @@ const SALES_LOSS_COLUMNS = [
 ];
 
 const SALES_LOSS_DETAIL_COLUMNS = [
-  { key: "SNo", header: "S.No" }, { key: "SortNo", header: "Sort No" },
+  { key: "SNo", header: "S.No" }, { key: "SortNo", header: "Short No" },
   { key: "ShadeNo", header: "Shade No" }, { key: "Code", header: "Order No" },
   { key: "ProductName", header: "Product Name" }, { key: "Customer", header: "Customer" },
   { key: "Qty", header: "Qty" }, { key: "Month", header: "Month" },
@@ -37,7 +37,7 @@ const CANCELLED_STATUSES = ["sale_loss"];
 // Product name as saved on the order / product.
 const productNameOf = (o) => o.product?.Name || o.OrderDetails?.ProductName || "";
 
-// Sort No = leading number in the product name ("1155 - Lovely Lady ..." -> "1155").
+// Short No = leading number in the product name ("1155 - Lovely Lady ..." -> "1155").
 const sortNoOf = (o) => {
   const m = productNameOf(o).match(/^\s*(\d[\w.]*)/);
   return m ? m[1] : (o.OrderDetails?.SortNo || o.product?.SortNo || "—");
@@ -260,7 +260,7 @@ export default function SalesLossReportPage() {
                 <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 800 }}>
                   <thead>
                     <tr>
-                      {["S.No", "Sort No", "Shade", "Enquiry No", "Product Name", "Customer", "Qty", "Month", "Value Lost"].map((h) => (
+                      {["S.No", "Short No", "Shade", "Enquiry No", "Product Name", "Customer", "Qty", "Month", "Value Lost"].map((h) => (
                         <th key={h} style={th}>{h}</th>
                       ))}
                     </tr>

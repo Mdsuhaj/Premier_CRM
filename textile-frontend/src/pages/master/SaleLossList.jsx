@@ -1,6 +1,6 @@
 // src/pages/master/SaleLossList.jsx
 //
-// Sale Loss page — admin + system_admin.
+// Sale Loss page — admin + approver.
 // Lists every order whose status is Sale Loss, with its own columns
 // (Sale Loss Reason / Marked On / Marked By).
 //
@@ -20,6 +20,18 @@ const ACCENT = "#8A5A0E"; // Sale Loss colour
 
 const UOM_LABEL_OVERRIDES = { Meter: "Mtr", Box: "Cases" };
 const uomLabel = (v) => UOM_LABEL_OVERRIDES[v] || v;
+// Total on top; for 50/100-pcs orders the split is listed underneath.
+const SplitQty = ({ total, a50, a100, split }) => (
+  <div style={{ lineHeight: 1.35, whiteSpace: "nowrap" }}>
+    <div style={{ fontWeight: 600 }}>{total}</div>
+    {split && (
+      <div style={{ fontSize: 12, fontWeight: 700, color: "#1D6FE8" }}>
+        <div>50 Pcs: {a50 || 0}</div>
+        <div>100 Pcs: {a100 || 0}</div>
+      </div>
+    )}
+  </div>
+);
 
 // Table columns for THIS page.
 const COLUMNS = [
@@ -47,12 +59,12 @@ export default function SaleLossList() {
     (async () => {
       try {
         const params = {};
-        if (role === "admin") params.scope = "own_and_team";
+        if (role === "checker") params.scope = "own_and_team";
         const [ordRes, custRes, prodRes, usersRes] = await Promise.all([
           API.get("/orders", { params }),
           API.get("/customers"),
           API.get("/products"),
-          API.get("/users", { params: { roles: "admin,system_admin,end_user" } }).catch(() => ({ data: [] })),
+          API.get("/users", { params: { roles: "checker,approver,maker" } }).catch(() => ({ data: [] })),
         ]);
         const people = usersRes.data || [];
         const customersById = {};
@@ -69,6 +81,11 @@ export default function SaleLossList() {
               people.find((p) => String(p.Id ?? p.id) === String(o.AssignedTo))?.Name ||
               null;
             const customer = o.customer || customersById[o.CustomerId];
+            // The Maker who placed this order (shown in "Following Person").
+            const orderedBy =
+              o.creator && String(o.creator.role || "").toLowerCase() === "maker"
+                ? (o.creator.name || o.creator.Name || null)
+                : null;
             return {
               id: o.Code,
               dbId: o.Id,
@@ -77,7 +94,10 @@ export default function SaleLossList() {
               subType: o.SubType || "—",
               uom: d.UOM || d.uom || o.product?.UOM || productsById[o.ProductId]?.UOM || "—",
               qty: o.Quantity,
-              followPerson: assigned || customer?.ContactPersons?.[0]?.contactName || "—",
+              qty50: Number(d.Qty50) || 0,
+              qty100: Number(d.Qty100) || 0,
+              isSplit: d.Qty50 != null || d.Qty100 != null,
+              followPerson: orderedBy || assigned || customer?.ContactPersons?.[0]?.contactName || "—",
               date: o.CreatedAt ? o.CreatedAt.substring(0, 10) : "",
               deliveryDate: o.DeliveryDate ? o.DeliveryDate.substring(0, 10) : null,
               groupRef: d.GroupRef ?? d.CartRef ?? null,
@@ -110,6 +130,9 @@ export default function SaleLossList() {
       isGroup: true,
       memberIds: m.map((x) => x.dbId),
       qty: m.reduce((s, x) => s + (parseFloat(x.qty) || 0), 0),
+      qty50: m.reduce((s, x) => s + (x.qty50 || 0), 0),
+      qty100: m.reduce((s, x) => s + (x.qty100 || 0), 0),
+      isSplit: m.some((x) => x.isSplit),
     }));
     return [...singles, ...groupRows].sort((a, b) => b.dbId - a.dbId);
   })();
@@ -210,7 +233,7 @@ export default function SaleLossList() {
                   <td style={{ ...td, fontSize: 14, fontWeight: 500 }}>{o.customer}</td>
                   <td style={td}>{o.subType}</td>
                   <td style={td}>{uomLabel(o.uom)}</td>
-                  <td style={td}>{o.qty}</td>
+                  <td style={td}><SplitQty total={o.qty} a50={o.qty50} a100={o.qty100} split={o.isSplit} /></td>
                   <td style={{ ...td, color: themeG.textSub }}>{o.followPerson}</td>
                   <td style={{ ...td, fontSize: 12, whiteSpace: "nowrap" }}>{o.deliveryDate || "—"}</td>
                   <td style={{ ...td, maxWidth: 240, color: ACCENT, fontWeight: 600 }}>{o.reason}</td>

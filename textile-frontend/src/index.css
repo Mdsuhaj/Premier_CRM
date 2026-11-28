@@ -375,7 +375,7 @@ table.data-dark tfoot td { padding: .65rem .7rem; font-weight: 700; background: 
 .mr-table-viewport::-webkit-scrollbar-thumb:hover { background: #7C93AC; }
 
 /* Two-level sticky header for Product Wise View: the outer column-title
-   row (Product Code / Sort No / Shade No / Name) sticks at the very top;
+   row (Product Code / Short No / Shade No / Name) sticks at the very top;
    each expanded product's own field-label sub-header sticks directly
    underneath it. Only the real data rows (the product rows themselves,
    and the customer detail rows below an expanded product) scroll past

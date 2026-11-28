@@ -13,7 +13,7 @@ import API from "../services/api";
 // *string* '["Tirumangalam","Melur"]' — not an array — which used to get
 // wrapped as a single bogus element (`[' ["Tirumangalam","Melur"]']`).
 // That broke both the Taluk dropdown (rendered the raw text instead of
-// two options) and District derivation for end_users (findDistrictForTaluk
+// two options) and District derivation for makers (findDistrictForTaluk
 // couldn't match the mangled string, so assignedDistricts came back empty
 // and the form got stuck on "Not set — contact admin").
 //
@@ -45,7 +45,7 @@ function readAssignedAreas(key) {
 }
 
 // Same Tamil Nadu district -> taluk map used in the full Add Customer
-// form and CustomerView — needed here because an end_user's Employee/User
+// form and CustomerView — needed here because a maker's Employee/User
 // record only ever stores Taluk, never District (District assignment only
 // applies to admin-role employees). So for a Field Officer, "their
 // district" has to be derived by reverse-looking-up their Taluk(s), not
@@ -101,7 +101,7 @@ function findDistrictForTaluk(taluk) {
 
 // ─────────────────────────────────────────────────────────────────────────
 // Quick Add Customer — a fast-path alternative to the full Add Customer
-// form (AddCustomer.jsx), for the common case: a Marketing/System Admin
+// form (AddCustomer.jsx), for the common case: a Marketing/Approver
 // user is on a call or standing in front of a shop and just needs to get
 // the customer into the system *now*, without filling in GST, PAN,
 // multiple addresses/contacts, credit limits, etc.
@@ -139,24 +139,24 @@ const inputStyle = {
 export default function QuickAddCustomerModal({ themeG, onClose, onCreated }) {
   const role = localStorage.getItem("role") || "";
   // Same 3-tier rule enforced server-side (CustomerController::store()):
-  //   - end_user (Field Officer): District is fixed to their own
+  //   - maker (Field Officer): District is fixed to their own
   //     assignment; Taluk is picked only from their own assigned Taluk(s)
   //     — e.g. Madurai / Madurai North + Tirumangalam can only add
   //     customers in exactly that combination.
   //   - admin (Marketing): District is fixed to their own assigned
   //     District(s); Taluk is free to pick anywhere within that district.
-  //   - system_admin (and anyone else): fully free, no lock.
+  //   - approver (and anyone else): fully free, no lock.
   const assignedTaluks    = readAssignedAreas("Taluk");
-  // For end_user, District is never actually stored on their own record —
+  // For maker, District is never actually stored on their own record —
   // only Taluk is (see EmployeeController — District assignment only ever
   // applies to admin-role employees). So derive it from their taluk(s)
   // instead of trusting a District field that's always empty here.
-  const derivedDistricts = role === "end_user"
+  const derivedDistricts = role === "maker"
     ? [...new Set(assignedTaluks.map(findDistrictForTaluk).filter(Boolean))]
     : readAssignedAreas("District");
   const assignedDistricts = derivedDistricts;
-  const districtLocked = role === "end_user" || role === "admin";
-  const talukLocked     = role === "end_user";
+  const districtLocked = role === "maker" || role === "checker";
+  const talukLocked     = role === "maker";
 
   const [shopName, setShopName] = useState("");
   const [contactName, setContactName] = useState("");
@@ -294,7 +294,7 @@ export default function QuickAddCustomerModal({ themeG, onClose, onCreated }) {
             </div>
             {(districtLocked || talukLocked) && (
               <p style={{ margin: "6px 0 0", fontSize: 11.5, color: themeG.textSub }}>
-                📍 Locked to your assigned area. Contact your {role === "end_user" ? "District Admin" : "System Admin"} to add a customer elsewhere.
+                📍 Locked to your assigned area. Contact your {role === "maker" ? "District Checker" : "Approver"} to add a customer elsewhere.
               </p>
             )}
           </div>

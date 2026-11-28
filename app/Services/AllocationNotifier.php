@@ -12,7 +12,7 @@ use Illuminate\Support\Facades\Log;
  * One place that decides WHO gets an in-app notification (the bell in the
  * top bar) for every allocation event, and WHAT it says.
  *
- * Events                      Customer  End User  Admin  System Admin
+ * Events                      Customer  Maker  Checker  Approver
  *  fully / partially allocated    yes      yes      -        yes
  *  stock shortage                 yes      yes     yes       yes
  *  allocation approved            yes      yes     yes        -
@@ -26,6 +26,11 @@ use Illuminate\Support\Facades\Log;
  */
 class AllocationNotifier
 {
+    /** Per-request caches so a batch of orders does not repeat the same user queries. */
+    private ?array $adminIdsCache = null;
+    private ?array $systemAdminIdsCache = null;
+    private $endUsersCache = null;
+
     /** Fully / partially allocated / stock shortage, decided from the numbers. */
     public function allocated(Order $order, int $allocatedQty, ?User $actor = null, ?int $availableStock = null): void
     {
@@ -129,14 +134,15 @@ class AllocationNotifier
         return $customer && $customer->UserId ? [(int) $customer->UserId] : [];
     }
 
-    /** End Users covering the customer's Taluk, plus whoever created the order if they are an end user. */
+    /** Makers covering the customer's Taluk, plus whoever created the order if they are an end user. */
     private function endUsers(Order $order): array
     {
         $customer = $order->customer ?? Customer::find($order->CustomerId);
         $ids = [];
 
         if ($customer && $customer->Taluk) {
-            foreach (User::where('role', 'end_user')->get() as $u) {
+            $this->endUsersCache ??= User::where('role', 'maker')->get();   // loaded once per request
+            foreach ($this->endUsersCache as $u) {
                 if (in_array($customer->Taluk, (array) $u->taluk, true)) {
                     $ids[] = (int) $u->id;
                 }
@@ -145,7 +151,7 @@ class AllocationNotifier
 
         if ($order->CreatedBy) {
             $creator = User::find($order->CreatedBy);
-            if ($creator && $creator->role === 'end_user') {
+            if ($creator && $creator->role === 'maker') {
                 $ids[] = (int) $creator->id;
             }
         }
@@ -153,17 +159,17 @@ class AllocationNotifier
         return $ids;
     }
 
-    /** The Admin who allocated (the actor, if admin) and Admins covering the customer's District. */
+    /** The Checker who allocated (the actor, if admin) and Checkers covering the customer's District. */
     // private function admins(Order $order, ?User $actor): array
     // {
     //     $ids = [];
-    //     if ($actor && $actor->role === 'admin') {
+    //     if ($actor && $actor->role === 'checker') {
     //         $ids[] = (int) $actor->id;
     //     }
 
     //     $customer = $order->customer ?? Customer::find($order->CustomerId);
     //     if ($customer && $customer->District) {
-    //         foreach (User::where('role', 'admin')->get() as $u) {
+    //         foreach (User::where('role', 'checker')->get() as $u) {
     //             if (in_array($customer->District, (array) $u->district, true)) {
     //                 $ids[] = (int) $u->id;
     //             }
@@ -172,21 +178,21 @@ class AllocationNotifier
 
     //     // Last-line fallback so an order never goes un-notified on the admin side.
     //     if (empty($ids)) {
-    //         $ids = User::where('role', 'admin')->pluck('id')->map(fn ($v) => (int) $v)->all();
+    //         $ids = User::where('role', 'checker')->pluck('id')->map(fn ($v) => (int) $v)->all();
     //     }
 
     //     return $ids;
     // }
 
-    /** Every Admin is notified: the same 1-2 admins allot orders for all districts. */
+    /** Every Checker is notified: the same 1-2 admins allot orders for all districts. */
     private function admins(Order $order, ?User $actor): array
     {
-        return User::where('role', 'admin')->pluck('id')->map(fn($v) => (int) $v)->all();
+        return $this->adminIdsCache ??= User::where('role', 'checker')->pluck('id')->map(fn($v) => (int) $v)->all();
     }
 
     private function systemAdmins(): array
     {
-        return User::where('role', 'system_admin')->pluck('id')->map(fn($v) => (int) $v)->all();
+        return $this->systemAdminIdsCache ??= User::where('role', 'approver')->pluck('id')->map(fn($v) => (int) $v)->all();
     }
 
     // ── delivery ──────────────────────────────────────────────────
@@ -196,13 +202,21 @@ class AllocationNotifier
         try {
             $userIds = array_unique(array_merge(...$groups));
 
+            if (empty($userIds)) {
+                return;
+            }
+
+            // One query for "who already got this", instead of one per user.
+            $alreadyIds = AppNotification::where('OrderId', $order->Id)
+                ->where('Type', $type)
+                ->where('Message', $message)
+                ->whereIn('UserId', $userIds)
+                ->pluck('UserId')
+                ->map(fn($v) => (int) $v)
+                ->all();
+
             foreach ($userIds as $userId) {
-                $already = AppNotification::where('UserId', $userId)
-                    ->where('OrderId', $order->Id)
-                    ->where('Type', $type)
-                    ->where('Message', $message)
-                    ->exists();
-                if ($already) {
+                if (in_array((int) $userId, $alreadyIds, true)) {
                     continue;
                 }
                 AppNotification::send($userId, $type, $title, $message, (int) $order->Id);

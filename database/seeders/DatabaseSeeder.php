@@ -8,28 +8,28 @@ class DatabaseSeeder extends Seeder
 {
     public function run(): void
     {
-        // Super Admin (email + password login, password hashed)
+        // Admin (email + password login, password hashed)
         $superAdminExists = DB::table('users')->where('email', 'aravindsiddharthp@gmail.com')->exists();
         if (!$superAdminExists) {
             DB::table('users')->insert([
-                'name'       => 'Super Admin',
+                'name'       => 'Admin',
                 'email'      => 'aravindsiddharthp@gmail.com',
                 'password'   => 'siddhu@1310',
-                'role'       => 'super_admin',
+                'role'       => 'admin',
                 'Status'     => 'active',
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);
         }
 
-        // System Admin (email + password login, password non-hashed stored as plain, bcrypt for auth)
+        // Approver (email + password login, password non-hashed stored as plain, bcrypt for auth)
         $systemAdminExists = DB::table('users')->where('email', 'systemadmin@premiercrm.com')->exists();
         if (!$systemAdminExists) {
             DB::table('users')->insert([
-                'name'       => 'System Admin',
+                'name'       => 'Approver',
                 'email'      => 'salmanparis@gmail.com',
                 'password'   => 'salman@123',
-                'role'       => 'system_admin',
+                'role'       => 'approver',
                 'Status'     => 'active',
                 'created_at' => now(),
                 'updated_at' => now(),

@@ -50,7 +50,7 @@ export default function Drafts() {
 
   useEffect(() => {
     const role = localStorage.getItem("role");
-    if (role !== "end_user") { navigate("/login"); return; }
+    if (role !== "maker") { navigate("/login"); return; }
     // eslint-disable-next-line
   }, []);
 

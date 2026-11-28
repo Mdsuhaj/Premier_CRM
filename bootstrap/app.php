@@ -23,6 +23,7 @@ return Application::configure(basePath: dirname(__DIR__))
     ]);
     $middleware->api(append: [
         \App\Http\Middleware\FlushEarly::class,
+        \App\Http\Middleware\AutoSaleLossTrigger::class,
     ]);
 
 })

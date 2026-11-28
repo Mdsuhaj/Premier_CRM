@@ -1,6 +1,6 @@
 // src/utils/endUserDrafts.js
 //
-// Saved-draft storage for the end_user (Field Officer) order flow.
+// Saved-draft storage for the maker (Field Officer) order flow.
 // A "draft" is a named snapshot of one customer's cart plus whatever
 // Requested Date / Ref No / Remarks had been filled in on the Cart
 // Checkout page — taken with "💾 Save as Draft" instead of submitting.
@@ -14,6 +14,7 @@
 //     id, customerId, customerName, customerCode,
 //     items: [ { key, product, qty } ],
 //     requestedDate, refNo, remarks,
+//     taxTemplate, cdFlag ("Yes"/"No"), priceListCode, deliveryPoint,
 //     createdAt, updatedAt,
 //   }
 
@@ -51,7 +52,7 @@ export function getDraft(id) {
 // Always creates a new draft — even if one already exists for the same
 // customer, so an officer can keep multiple separate drafts per
 // customer (e.g. two different orders queued up for the same shop).
-export function saveDraft({ customerId, customerName, customerCode, items, requestedDate, refNo, remarks }) {
+export function saveDraft({ customerId, customerName, customerCode, items, requestedDate, refNo, remarks, orderOptions }) {
   const all = readAll();
   const now = new Date().toISOString();
   const draft = {
@@ -63,6 +64,7 @@ export function saveDraft({ customerId, customerName, customerCode, items, reque
     requestedDate: requestedDate || "",
     refNo: refNo || "",
     remarks: remarks || "",
+    orderOptions: orderOptions || null,
     createdAt: now,
     updatedAt: now,
   };

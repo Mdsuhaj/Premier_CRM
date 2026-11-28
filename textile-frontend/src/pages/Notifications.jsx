@@ -36,19 +36,19 @@ export default function Notifications() {
   const [toDate, setToDate] = useState("");
 
   const Wrapper =
-    role === "customer" ? CustomerLayout : role === "end_user" ? EndUserLayout : Layout;
+    role === "customer" ? CustomerLayout : role === "maker" ? EndUserLayout : Layout;
 
   const load = () => {
     API.get("/notifications")
       .then((res) => setItems(res.data.notifications || []))
-      .catch(() => {})
+      .catch(() => { })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
     // Opening this page counts as "seen" — clears the bell badge too.
-    API.patch("/notifications/read-all").catch(() => {});
+    API.patch("/notifications/read-all").catch(() => { });
     const t = setInterval(load, 30000);
     return () => clearInterval(t);
   }, []);
@@ -57,7 +57,7 @@ export default function Notifications() {
     if (n.ReadAt) return;
     API.patch(`/notifications/${n.Id}/read`)
       .then(() => setItems((p) => p.map((x) => (x.Id === n.Id ? { ...x, ReadAt: new Date().toISOString() } : x))))
-      .catch(() => {});
+      .catch(() => { });
   };
 
   const shown = items.filter((n) => {
@@ -147,7 +147,7 @@ export default function Notifications() {
                 <tr>
                   <th style={{ ...th, width: 70 }}>S.No</th>
                   <th style={th}>Order Processing Updates</th>
-                  
+
                   <th style={{ ...th, width: 130 }}>Date</th>
                   <th style={{ ...th, width: 110 }}>Time</th>
                   <th style={{ ...th, width: 140 }}>Status</th>
@@ -171,19 +171,22 @@ export default function Notifications() {
                       >
                         <td style={td}>{i + 1}</td>
                         <td
-                          style={{ ...td, maxWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+                          style={{ ...td, maxWidth: 0 }}
                           title={`${n.Title} - ${n.Message}`}
                         >
-                          {!n.ReadAt && (
-                            <span style={{
-                              display: "inline-block", width: 8, height: 8, borderRadius: "50%",
-                              background: "#E15C5C", marginRight: 8,
-                            }} />
-                          )}
-                          <span style={{ fontWeight: 700 }}>{n.Title}</span>
-                          <span style={{ color: sub }}> — {n.Message}</span>
+                          {/* Block stays centered in the column; text inside starts at the same left edge on every row. */}
+                          <div style={{ width: "100%", maxWidth: 760, margin: "0 auto", textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {!n.ReadAt && (
+                              <span style={{
+                                display: "inline-block", width: 8, height: 8, borderRadius: "50%",
+                                background: "#E15C5C", marginRight: 8,
+                              }} />
+                            )}
+                            <span style={{ fontWeight: 700 }}>{n.Title}</span>
+                            <span style={{ color: sub }}> — {n.Message}</span>
+                          </div>
                         </td>
-                        
+
                         <td style={td}>{d ? d.toLocaleDateString("en-GB") : ""}</td>
                         <td style={td}>
                           {d ? d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }) : ""}

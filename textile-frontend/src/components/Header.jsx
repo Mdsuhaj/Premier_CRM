@@ -23,7 +23,7 @@ const pageTitles = {
   "/customer/dashboard":"Customer Dashboard",
   "/customer/shop": "Order Enquiry",
   "/customer/orders": "My Orders",
-  "/customer/complaints": "Raise a Complaint",
+  "/customer/complaints": "Report an Issue",
   "/customer/catalog": "Product Selection",
   "/customer/drafts": "Drafts",
   "/customer/enquiry": "Order Enquiry",
@@ -34,9 +34,9 @@ const pageTitles = {
   "/end-user/product-selection": "Product Selection",
   "/end-user/order-cart": "Order Cart",
   "/end-user/enquiry": "Order Enquired",
-  "/end-user/complaints": "Complaints & Claims",
+  "/end-user/complaints": "Issues & Claims",
   "/end-user/drafts": "My Drafts",
-  "/master/claims": "Complaints & Claims",
+  "/master/claims": "Issues & Claims",
 };
 
 
@@ -45,10 +45,10 @@ const CUSTOMER_ROLES = [
 ];
 
 const STAFF_ROLES = [
-  { value: "end_user",      label: "End User" },
-  { value: "admin",         label: "Admin" },
-  { value: "system_admin",  label: "System Admin" },
-  { value: "super_admin",   label: "Super Admin" },
+  { value: "maker",      label: "Maker" },
+  { value: "checker",         label: "Checker" },
+  { value: "approver",  label: "Approver" },
+  { value: "admin",   label: "Admin" },
 ];
 
 export default function Header({ sidebarOpen, onToggleSidebar, pageTitle: pageTitleProp } = {}) {
@@ -57,8 +57,8 @@ export default function Header({ sidebarOpen, onToggleSidebar, pageTitle: pageTi
   const { isDark, toggleTheme, colors } = useTheme();
   const user = JSON.parse(localStorage.getItem("user") || "{}");
   const role = localStorage.getItem("role") || "";
-  // Customers only ever see "Customer" in this dropdown; staff (End User /
-  // Admin / System Admin / Super Admin) only ever see the other three
+  // Customers only ever see "Customer" in this dropdown; staff (Maker /
+  // Checker / Approver / Admin) only ever see the other three
   // staff roles plus themselves — the two groups never mix.
   const visibleRoles = role === "customer" ? CUSTOMER_ROLES : STAFF_ROLES;
   // A page's own title (passed down by its layout) wins, then the route map.
@@ -97,10 +97,10 @@ export default function Header({ sidebarOpen, onToggleSidebar, pageTitle: pageTi
   };
 
   const roleLabel = {
-    super_admin: "Super Admin",
-    system_admin: "System Admin",
     admin: "Admin",
-    end_user: "End User",
+    approver: "Approver",
+    checker: "Checker",
+    maker: "Maker",
     customer: "Customer",
   }[role] || role;
 

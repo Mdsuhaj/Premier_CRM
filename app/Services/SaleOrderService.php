@@ -123,7 +123,7 @@ class SaleOrderService
                 // CRM-only
                 'CrmGroupRef' => $groupRef,
                 'CrmCustomerId' => $customer->Id,
-            ]));
+            ], $this->headerOptionColumns($order)));
         });
     }
 
@@ -188,11 +188,11 @@ class SaleOrderService
 
                 // Allocation workflow (merged in from the old
                 // product_allocations table — see AllocationController).
-                // 'not_submitted' = "not yet touched by Admin" (shows as Not
-                // Allocated in the UI). 'pending' is only written when Admin
-                // types a qty and clicks Approval — that is what System Admin
+                // 'not_submitted' = "not yet touched by Checker" (shows as Not
+                // Allocated in the UI). 'pending' is only written when Checker
+                // types a qty and clicks Approval — that is what Approver
                 // sees for review. Using 'not_submitted' here prevents new
-                // orders from appearing pre-allocated in the Admin's board.
+                // orders from appearing pre-allocated in the Checker's board.
                 'CrmCustomerId' => $header->CrmCustomerId,
                 'CrmAllocationStatus' => 'not_submitted',
                 'CrmErpStatus' => 'not_transferred',
@@ -209,7 +209,7 @@ class SaleOrderService
                 // CRM-only
                 'CrmOrderId' => $order->Id,
                 'CrmProductId' => $product->Id,
-            ]));
+            ], $this->lineOptionColumns($order)));
         });
     }
 
@@ -256,8 +256,14 @@ class SaleOrderService
             $update['REQUIREDDUEDATE'] = Carbon::parse($order->DeliveryDate)->startOfDay();
         }
 
+        $headerUpdate = ['IMPLASTUPDATEDATETIME' => $now];
+        if (!empty($details['PaymentMethod'])) {
+            $update['PAYMENTMETHODCODE'] = (string) $details['PaymentMethod'];
+            $headerUpdate['PAYMENTMETHODCODE'] = (string) $details['PaymentMethod'];
+        }
+
         SaleOrderLine::where('Id', $line->Id)->update($update);
-        SaleOrderHeader::where('RELATEDDEPENDENTID', $line->FATHERID)->update(['IMPLASTUPDATEDATETIME' => $now]);
+        SaleOrderHeader::where('RELATEDDEPENDENTID', $line->FATHERID)->update($headerUpdate);
     }
 
     /** Remove the staged line of a deleted CRM order (and its header once it has no lines left). */
@@ -279,12 +285,18 @@ class SaleOrderService
         });
     }
 
-    /** ERP-layout column names of a staging table (CRM-only helper columns removed). */
+    /**
+     * ERP-layout column names of a staging table (CRM-only helper columns removed).
+     * Cached for an hour: the table layout rarely changes, and this used to hit
+     * the database for the column list on every transferred row.
+     */
     public function exportColumns(string $modelClass): array
     {
-        $model = new $modelClass();
-        $all = \Illuminate\Support\Facades\Schema::getColumnListing($model->getTable());
-        return array_values(array_filter($all, fn($c) => !in_array($c, $modelClass::CRM_ONLY_COLUMNS, true)));
+        return \Illuminate\Support\Facades\Cache::remember('export_columns:' . $modelClass, 3600, function () use ($modelClass) {
+            $model = new $modelClass();
+            $all = \Illuminate\Support\Facades\Schema::getColumnListing($model->getTable());
+            return array_values(array_filter($all, fn($c) => !in_array($c, $modelClass::CRM_ONLY_COLUMNS, true)));
+        });
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -336,16 +348,16 @@ class SaleOrderService
      * IMPCREATIONUSER on every staged Header/Line — and, since
      * OracleSalesOrderTransfer copies these columns verbatim, on the real
      * Oracle SALESORDERIBEAN/SALESORDERLINEIBEAN rows too — must read as
-     * the responsible Admin, never the End User or Customer who actually
+     * the responsible Checker, never the Maker or Customer who actually
      * placed the order. Resolved by the customer's own District, the same
      * area-matching OrderController::adminsForDistrict() uses elsewhere;
-     * falls back to any Admin, then the literal "Admin" if none exist.
+     * falls back to any Checker, then the literal "Checker" if none exist.
      */
     private function adminNameForCustomer(?Customer $customer): string
     {
-        $admins = User::where('role', 'admin')->whereNotNull('name')->get();
+        $admins = User::where('role', 'checker')->whereNotNull('name')->get();
         if ($admins->isEmpty()) {
-            return 'Admin';
+            return 'Checker';
         }
 
         $district = $customer->District ?? null;
@@ -429,7 +441,7 @@ class SaleOrderService
                             ->first();
 
                         if ($addrRow) {
-                            $addrArr   = array_change_key_case((array) $addrRow, CASE_UPPER);
+                            $addrArr = array_change_key_case((array) $addrRow, CASE_UPPER);
                             $addressee = isset($addrArr['ADDRESSEE']) && $addrArr['ADDRESSEE'] !== null
                                 ? trim((string) $addrArr['ADDRESSEE'])
                                 : null;
@@ -455,6 +467,50 @@ class SaleOrderService
         }
 
         return $this->deliveryPointCache[$numberId] = $result;
+    }
+
+    /**
+     * Tax / CD Flag / Price picked by the END USER at checkout (kept on
+     * Orders.OrderDetails) -> the staged ERP line columns, so "Transfer to ERP"
+     * sends exactly what the end user chose. Only keys the user actually chose
+     * are returned, so the config defaults stay for orders that have none.
+     */
+    private function lineOptionColumns(Order $order): array
+    {
+        $d = is_array($order->OrderDetails) ? $order->OrderDetails : [];
+        $cols = [];
+        if (!empty($d['TaxTemplate'])) {
+            $cols['TAXTEMPLATECODE'] = (string) $d['TaxTemplate'];
+        }
+        // Payment method picked by the Maker (e.g. 041) instead of the config default 109.
+        if (!empty($d['PaymentMethod'])) {
+            $cols['PAYMENTMETHODCODE'] = (string) $d['PaymentMethod'];
+        }
+        if (array_key_exists('CdFlag', $d)) {
+            $cols['CrmCdFlag'] = $d['CdFlag'] ? 1 : 0;
+        }
+        if (!empty($d['PriceListCode'])) {
+            $cols['CrmPriceListCode'] = (string) $d['PriceListCode'];
+        }
+        if (!empty($d['PackingCode'])) {
+            $cols['CrmPackingCode'] = (string) $d['PackingCode'];
+        }
+        return $cols;
+    }
+
+    /** Header copy of the Price choice (goes to Oracle SALESORDERIBEAN.MARKETCODE on transfer). */
+    private function headerOptionColumns(Order $order): array
+    {
+        $d = is_array($order->OrderDetails) ? $order->OrderDetails : [];
+        $cols = [];
+        if (!empty($d['PriceListCode'])) {
+            $cols['CrmPriceListCode'] = (string) $d['PriceListCode'];
+        }
+        // Payment method picked by the Maker (e.g. 041) instead of the config default 109.
+        if (!empty($d['PaymentMethod'])) {
+            $cols['PAYMENTMETHODCODE'] = (string) $d['PaymentMethod'];
+        }
+        return $cols;
     }
 
     private function userName($caller): ?string

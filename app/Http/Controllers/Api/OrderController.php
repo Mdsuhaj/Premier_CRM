@@ -26,7 +26,7 @@ class OrderController extends Controller
     public function index(Request $request)
     {
         // NOTE: 'creator' added so the frontend (OrderList.jsx) can tell
-        // whether an order was placed by the end_user themself ("My
+        // whether an order was placed by the maker themself ("My
         // Orders") or by one of their customers directly ("Customer
         // Orders") — see detectPlacement() on the frontend. Requires an
         // Order::creator() relationship, e.g.
@@ -65,7 +65,7 @@ class OrderController extends Controller
             $query->where('CustomerId', $customerId);
         }
 
-        // End Users (Field Officers) see:
+        // Makers (Field Officers) see:
         //   - orders they personally created (CreatedBy = them), i.e.
         //     staff-placed orders (My Orders), AND
         //   - orders placed by any of their own customers directly via
@@ -78,14 +78,18 @@ class OrderController extends Controller
         // used by the read-only "Order Enquiry" screen so a field officer
         // can see what's pending approval across their whole area, not
         // just their own entries / their own customers.
-        if ($caller && $caller->role === 'end_user') {
-            $taluks    = $this->callerAreas($caller, 'Taluk');
+        if ($caller && $caller->role === 'maker') {
+            $taluks = $this->callerAreas($caller, 'Taluk');
             $districts = $this->callerAreas($caller, 'District');
 
             // Collect customers in any of the end-user's assigned Taluks OR Districts.
             // This lets a Chennai end-user see orders from Chennai customers even when
             // the customer's Taluk field doesn't match exactly but their District does.
             $customerIds = Customer::where(function ($q) use ($taluks, $districts) {
+                if (empty($taluks) && empty($districts)) {
+                    $q->whereRaw('1 = 0');   // no district any more (area codes instead) -> no area customers
+                    return;
+                }
                 if (!empty($taluks)) {
                     $q->whereIn('Taluk', $taluks);
                 }
@@ -94,40 +98,68 @@ class OrderController extends Controller
                 }
             })->pluck('Id');
 
+
+            // + customers that ordered inside this maker's AREA CODES (Orders.AreaCode)
+            if ($this->ordersHaveAreaCode()) {
+                $mk = $this->makerAreaCodes($caller);
+                $byArea = $mk === null
+                    ? Order::whereNotNull('AreaCode')->distinct()->pluck('CustomerId')
+                    : (empty($mk) ? collect() : Order::whereIn(DB::raw('UPPER(AreaCode)'), $mk)->distinct()->pluck('CustomerId'));
+                $customerIds = $customerIds->merge($byArea)->unique()->values();
+            }
+
             if ($request->query('scope') === 'area') {
                 $query->whereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
             } else {
-                // "own" scope (default): mine + my customers'.
-                $query->where(function ($q) use ($caller, $customerIds) {
+                // "own" scope (default): MY orders + orders my area's customers placed
+                // themselves (cart checkout). Orders placed by ANOTHER staff member
+                // (another Maker / Checker) are never shown, even when that person
+                // works in the same city / district.
+                $staffIds = User::whereIn('role', ['maker', 'checker', 'approver', 'admin'])->pluck('id');
+                $query->where(function ($q) use ($caller, $customerIds, $staffIds) {
                     $q->where('CreatedBy', $caller->id)
-                        ->orWhereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
+                        ->orWhere(function ($q2) use ($customerIds, $staffIds) {
+                            $q2->whereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds)
+                                ->where(function ($q3) use ($staffIds) {
+                                    $q3->whereNull('CreatedBy')
+                                        ->orWhereNotIn('CreatedBy', $staffIds->isEmpty() ? [0] : $staffIds);
+                                });
+                        });
                 });
             }
         }
 
-        // Admins only see orders for customers within their own assigned
+        // Checkers only see orders for customers within their own assigned
         // District(s) — matches the same scoping already applied to which
-        // customers they can see/order for. System/Super Admin unscoped.
-        // (Admin district scoping removed: every Admin sees every order; the
+        // customers they can see/order for. System/Admin unscoped.
+        // (Checker district scoping removed: every Checker sees every order; the
         // District / State filters on Marketing Review narrow the view instead.)
 
         // Customers only ever see their own orders (for tracking delivery
         // status) — never the full company order book.
-                // Customers only ever see their own orders (for tracking delivery
+        // Customers only ever see their own orders (for tracking delivery
         // status) — never the full company order book.
+        // Orders still waiting for the area Maker's review are not visible downstream yet
+        // (Checker / Approver / Admin / Maker lists) — the Maker works on them in Customer Orders.
+        if ($caller && $caller->role !== 'customer') {
+            $query->where('Status', '!=', 'maker_review');
+        }
         if ($caller && $caller->role === 'customer') {
             $customer = Customer::where('UserId', $caller->id)->first();
-            $query->where('CustomerId', $customer->Id ?? 0);
+            // A customer only sees orders THEY placed — never the ones a Maker / staff placed on their behalf.
+            $query->where('CustomerId', $customer->Id ?? 0)
+                ->where('CreatedBy', $caller->id)
+                ->whereNotIn('Status', ['sale_loss', 'saleloss', 'lost']);   // Sale Loss is internal — hidden from the customer
         }
 
-        // Order Enquiry's "Final Approval" queue for System Admin must only
-        // show orders Admin has actually allocated stock to via Marketing
+        // Order Enquiry's "Final Approval" queue for Approver must only
+        // show orders Checker has actually allocated stock to via Marketing
         // Review — otherwise a brand-new order is visible (and actionable)
-        // to System Admin the moment it's placed, skipping Admin entirely.
-        // Sent only by OrderEnquiry.jsx for system_admin — doesn't affect
+        // to Approver the moment it's placed, skipping Checker entirely.
+        // Sent only by OrderEnquiry.jsx for approver — doesn't affect
         // Order List / Sales Order / Dashboard, which still need the full
         // unscoped view for that role.
-        if ($request->boolean('allocated_only') && $caller && $caller->role === 'system_admin') {
+        if ($request->boolean('allocated_only') && $caller && $caller->role === 'approver') {
             $query->whereExists(function ($q) {
                 $q->from('sale_order_line')
                     ->whereColumn('sale_order_line.CrmOrderId', 'Orders.Id')
@@ -137,27 +169,41 @@ class OrderController extends Controller
 
         $orders = $query->orderByDesc('Id')->get();
 
-        // Allocation stage data (Pending / Partial / Fully allocated / Approved /
-        // ERP Transfer) for the Order List dropdown. Opt-in (?with_allocation=1) so
-        // every other screen that calls GET /orders stays as light as before.
-        // Read from the orders the caller can already see, so an End User only
-        // gets this for their own scope — no extra data is exposed.
+        \App\Services\CustomerCodeResolver::preload($orders->map(fn ($o) => $o->customer->OracleId ?? null));
+        $orders->each(function ($o) {
+            if ($o->customer) {
+                $o->customer->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($o->customer));
+            }
+        });
+
         if ($request->boolean('with_allocation') && $orders->isNotEmpty()) {
             $lines = DB::table('sale_order_line')
                 ->whereIn('CrmOrderId', $orders->pluck('Id'))
-                ->select('CrmOrderId', 'USERPRIMARYQUANTITY', 'CrmAllocationStatus', 'CrmErpStatus', 'CrmFirstAllocatedAt', 'CrmMeters')
+                ->select('CrmOrderId', 'USERPRIMARYQUANTITY', 'CrmAllocationStatus', 'CrmErpStatus', 'CrmFirstAllocatedAt', 'CrmMeters', 'CrmTotalMtrQty', 'CrmAlloc50', 'CrmAlloc100')
                 ->get()
                 ->keyBy('CrmOrderId');
 
             $orders->each(function ($o) use ($lines) {
                 $l = $lines->get($o->Id);
-                $o->setAttribute('AllocationSummary', $l ? [
-                    'allocatedQty'     => (int) ($l->USERPRIMARYQUANTITY ?? 0),
-                    'status'           => $l->CrmAllocationStatus,
-                    'erpStatus'        => $l->CrmErpStatus ?? 'not_transferred',
+                if (!$l) {
+                    $o->setAttribute('AllocationSummary', null);
+                    return;
+                }
+                // Total Mtr = saved total, else cases x Mtr (same rule as Marketing Review).
+                $stored = (float) ($l->CrmTotalMtrQty ?? 0);
+                $perCase = (float) preg_replace('/[^\d.]/', '', (string) $l->CrmMeters);
+                $totalMtr = $stored > 0 ? $stored : (int) ($l->USERPRIMARYQUANTITY ?? 0) * $perCase;
+
+                $o->setAttribute('AllocationSummary', [
+                    'allocatedQty' => (int) ($l->USERPRIMARYQUANTITY ?? 0),
+                    'status' => $l->CrmAllocationStatus,
+                    'erpStatus' => $l->CrmErpStatus ?? 'not_transferred',
                     'firstAllocatedAt' => $l->CrmFirstAllocatedAt,
-                    'meters'           => $l->CrmMeters,
-                ] : null);
+                    'meters' => $l->CrmMeters,
+                    'totalMtr' => round($totalMtr, 2),
+                    'alloc50' => (int) ($l->CrmAlloc50 ?? 0),
+                    'alloc100' => (int) ($l->CrmAlloc100 ?? 0),
+                ]);
             });
         }
 
@@ -176,13 +222,23 @@ class OrderController extends Controller
             return response()->json(['message' => 'Order not found'], 404);
         }
 
+        // Same rule as the list: a customer can only open an order they placed themselves.
+        $viewer = request()->user();
+        if ($viewer && $viewer->role === 'customer' && (int) $order->CreatedBy !== (int) $viewer->id) {
+            return response()->json(['message' => 'Order not found'], 404);
+        }
+
+        if ($order->customer) {
+            $order->customer->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($order->customer));
+        }
+
         return response()->json($order);
     }
 
     /**
      * POST /api/orders
      *
-     * Staff-only (Field Officer / Admin / System Admin) — they set pricing
+     * Staff-only (Field Officer / Checker / Approver) — they set pricing
      * and discount directly. Customers place orders through the cart/
      * enquiry flow instead (see storeBulk below), where price always comes
      * from the Product itself and no self-discount is possible.
@@ -220,16 +276,16 @@ class OrderController extends Controller
     //     $orderCustomer = Customer::find($validated['customerId']);
     //     $caller = $request->user();
 
-    //     // Field Officer (end_user) can only place orders for customers in
-    //     // their own assigned Taluk(s); Admin only within their own assigned
-    //     // District(s). System/Super Admin unscoped.
-    //     if ($caller && $caller->role === 'end_user') {
+    //     // Field Officer (maker) can only place orders for customers in
+    //     // their own assigned Taluk(s); Checker only within their own assigned
+    //     // District(s). System/Admin unscoped.
+    //     if ($caller && $caller->role === 'maker') {
     //         $taluks = $this->callerAreas($caller, 'Taluk');
     //         if (!$orderCustomer || !in_array($orderCustomer->Taluk, $taluks, true)) {
     //             return response()->json(['message' => 'You can only place orders for customers in your own assigned Taluk(s).'], 403);
     //         }
     //     }
-    //     if ($caller && $caller->role === 'admin') {
+    //     if ($caller && $caller->role === 'checker') {
     //         $districts = $this->callerAreas($caller, 'District');
     //         if (!$orderCustomer || !in_array($orderCustomer->District, $districts, true)) {
     //             return response()->json(['message' => 'You can only place orders for customers in your own assigned District(s).'], 403);
@@ -275,10 +331,10 @@ class OrderController extends Controller
     //         })(),
     //     ]);
 
-    //     // Flow: END USER -> Places Order -> CRM creates Order -> Email -> Admin
+    //     // Flow: END USER -> Places Order -> CRM creates Order -> Email -> Checker
     //     $this->sendToUsers(
     //         $this->adminsForDistrict($orderCustomer->District ?? null),
-    //         new OrderPlacedAdminMail($order, $caller->role === 'end_user' ? 'End User' : 'Admin')
+    //         new OrderPlacedAdminMail($order, $caller->role === 'maker' ? 'Maker' : 'Checker')
     //     );
 
     //     return response()->json($order->load(['customer', 'product']), 201);
@@ -311,9 +367,12 @@ class OrderController extends Controller
             'orderDetails' => 'nullable|array',
             // Same value on every POST of one cart → all its products become lines of ONE ERP header.
             'cartRef' => 'nullable|string|max:80',
+            'areaCode' => 'nullable|string|max:20',
             'piecesOfLength' => 'nullable|string|max:100',
             'uom' => 'nullable|string|max:50',
             'remarks' => 'nullable|string|max:500',
+            // Tax / CD Flag / Price / Delivery Point — chosen by the END USER at checkout.
+            ...$this->endUserOptionRules($request),
         ]);
 
         if (empty($validated['customerId']) && empty($validated['oracleCustomerId'])) {
@@ -333,16 +392,10 @@ class OrderController extends Controller
         // Local customers keep the original Taluk/District scoping.
         // (Oracle customers were already area-checked in resolveOracleCustomer.)
         if (!$isOracleCustomer) {
-            if ($caller && $caller->role === 'end_user') {
+            if ($caller && $caller->role === 'maker') {
                 $taluks = $this->callerAreas($caller, 'Taluk');
                 if (!$orderCustomer || !in_array($orderCustomer->Taluk, $taluks, true)) {
                     return response()->json(['message' => 'You can only place orders for customers in your own assigned Taluk(s).'], 403);
-                }
-            }
-            if ($caller && $caller->role === 'admin') {
-                $districts = $this->callerAreas($caller, 'District');
-                if (!$orderCustomer || !in_array($orderCustomer->District, $districts, true)) {
-                    return response()->json(['message' => 'You can only place orders for customers in your own assigned District(s).'], 403);
                 }
             }
         }
@@ -357,71 +410,76 @@ class OrderController extends Controller
         $totalAmount = round($qty * $pricePerUnit * (1 - $discountPct / 100), 2);
 
         $order = DB::transaction(function () use ($validated, $product, $orderCustomer, $caller, $request, $pricePerUnit, $discountPct, $totalAmount) {
-        $order = $this->createOrderWithUniqueCode([
-            'CustomerId' => $orderCustomer->Id,
-            'ProductId' => $product->Id,
-            'Category' => $product->Category,
-            'SubType' => $product->SubType,
-            'Quantity' => $validated['qty'],
-            'PricePerUnit' => $pricePerUnit,
-            'DiscountPct' => $discountPct,
-            'TotalAmount' => $totalAmount,
-            'Status' => 'pending',
-            'PaymentStatus' => 'unpaid',
-            'DeliveryDate' => $validated['deliveryDate'] ?? null,
-            'Notes' => $validated['notes'] ?? null,
-            'CreatedBy' => $request->user()->id,
-            'OrderDetails' => (function () use ($validated, $product, $orderCustomer) {
-                $details = $validated['orderDetails'] ?? [];
-                if (!empty($validated['piecesOfLength'])) {
-                    $details['PiecesOfLength'] = $validated['piecesOfLength'];
-                }
-                if (!empty($validated['uom'])) {
-                    $details['UOM'] = $validated['uom'];
-                }
-                if (!empty($validated['remarks'])) {
-                    $details['Remarks'] = $validated['remarks'];
-                }
-                // Oracle snapshot — what was actually ordered, as Oracle knows it.
-                if (!empty($validated['oracleProduct'])) {
-                    $details['OracleProductId'] = (string) ($validated['oracleProduct']['id'] ?? '');
-                    $details['SortNo'] = $product->SortNo;
-                    $details['ShadeNo'] = $product->ShadeNo;
-                    $details['ProductName'] = $product->Name;
-                }
-                if (!empty($validated['oracleCustomerId'])) {
-                    $details['OracleCustomerId'] = (string) $validated['oracleCustomerId'];
-                    $details['CustomerName'] = $orderCustomer->Name;
-                }
-                return $details ?: null;
-            })(),
-        ]);
-
-        // ERP staging: add this product as a LINE on the order's header
-        // (sale_order_header / sale_order_line). Wrapped in try/catch so an
-        // Oracle timeout doesn't block order creation — if staging fails,
-        // resolveLine() in AllocationController will re-stage it on the fly
-        // the first time Admin allocates against this order.
-        try {
-            app(SaleOrderService::class)->stageOrder(
-                $order, $product, $orderCustomer, $caller,
-                $validated['orderDetails']['GroupRef'] ?? $validated['cartRef'] ?? null,
-                $validated['notes'] ?? null
-            );
-        } catch (\Throwable $e) {
-            \Log::warning('stageOrder failed on order creation — will retry at allocation time', [
-                'orderId' => $order->Id,
-                'error'   => $e->getMessage(),
+            $order = $this->createOrderWithUniqueCode([
+                '_AreaCode' => $this->resolveAreaCode($validated['areaCode'] ?? null, $orderCustomer),
+                'CustomerId' => $orderCustomer->Id,
+                'ProductId' => $product->Id,
+                'Category' => $product->Category,
+                'SubType' => $product->SubType,
+                'Quantity' => $validated['qty'],
+                'PricePerUnit' => $pricePerUnit,
+                'DiscountPct' => $discountPct,
+                'TotalAmount' => $totalAmount,
+                'Status' => 'pending',
+                'PaymentStatus' => 'unpaid',
+                'DeliveryDate' => $validated['deliveryDate'] ?? null,
+                'Notes' => $validated['notes'] ?? null,
+                'CreatedBy' => $request->user()->id,
+                'OrderDetails' => (function () use ($validated, $product, $orderCustomer) {
+                    $details = $validated['orderDetails'] ?? [];
+                    $details = array_merge($details, $this->endUserOptionDetails($validated));
+                    if (!empty($validated['piecesOfLength'])) {
+                        $details['PiecesOfLength'] = $validated['piecesOfLength'];
+                    }
+                    if (!empty($validated['uom'])) {
+                        $details['UOM'] = $validated['uom'];
+                    }
+                    if (!empty($validated['remarks'])) {
+                        $details['Remarks'] = $validated['remarks'];
+                    }
+                    // Oracle snapshot — what was actually ordered, as Oracle knows it.
+                    if (!empty($validated['oracleProduct'])) {
+                        $details['OracleProductId'] = (string) ($validated['oracleProduct']['id'] ?? '');
+                        $details['SortNo'] = $product->SortNo;
+                        $details['ShadeNo'] = $product->ShadeNo;
+                        $details['ProductName'] = $product->Name;
+                    }
+                    if (!empty($validated['oracleCustomerId'])) {
+                        $details['OracleCustomerId'] = (string) $validated['oracleCustomerId'];
+                        $details['CustomerName'] = $orderCustomer->Name;
+                    }
+                    return $details ?: null;
+                })(),
             ]);
-        }
 
-        return $order;
+            // ERP staging: add this product as a LINE on the order's header
+            // (sale_order_header / sale_order_line). Wrapped in try/catch so an
+            // Oracle timeout doesn't block order creation — if staging fails,
+            // resolveLine() in AllocationController will re-stage it on the fly
+            // the first time Checker allocates against this order.
+            try {
+                app(SaleOrderService::class)->stageOrder(
+                    $order,
+                    $product,
+                    $orderCustomer,
+                    $caller,
+                    $validated['orderDetails']['GroupRef'] ?? $validated['cartRef'] ?? null,
+                    $validated['notes'] ?? null
+                );
+            } catch (\Throwable $e) {
+                \Log::warning('stageOrder failed on order creation — will retry at allocation time', [
+                    'orderId' => $order->Id,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+
+            return $order;
         });
 
-        // Flow: END USER -> Places Order -> CRM creates Order -> Email -> Admin
+        // Flow: END USER -> Places Order -> CRM creates Order -> Email -> Checker
         $this->sendToUsers(
             $this->adminsForDistrict($orderCustomer->District ?? null),
-            new OrderPlacedAdminMail($order, $caller->role === 'end_user' ? 'End User' : 'Admin')
+            new OrderPlacedAdminMail($order, $caller->role === 'maker' ? 'Maker' : 'Checker')
         );
 
         return response()->json($order->load(['customer', 'product']), 201);
@@ -430,7 +488,7 @@ class OrderController extends Controller
     /**
      * POST /api/orders/cart
      *
-     * Field Officer / Admin cart checkout in ONE request. Before this, the
+     * Field Officer / Checker cart checkout in ONE request. Before this, the
      * front-end posted every cart line to POST /orders one after another, and
      * each call re-queried Oracle for the customer, queried Oracle for the
      * product, staged the ERP line and sent e-mails synchronously — so a cart
@@ -451,6 +509,7 @@ class OrderController extends Controller
             'deliveryDate' => 'nullable|date',
             'notes' => 'nullable|string',
             'cartRef' => 'nullable|string|max:80',
+            'areaCode' => 'nullable|string|max:20',
             'items' => 'required|array|min:1|max:300',
             'items.*.oracleProduct' => 'required|array',
             'items.*.oracleProduct.id' => 'nullable',
@@ -462,6 +521,15 @@ class OrderController extends Controller
             'items.*.uom' => 'nullable|string|max:50',
             'items.*.piecesOfLength' => 'nullable|string|max:100',
             'items.*.remarks' => 'nullable|string|max:500',
+            'items.*.mtrPerQty' => 'nullable|numeric|min:0|max:100000',
+            'items.*.qty50' => 'nullable|integer|min:0',
+            'items.*.qty100' => 'nullable|integer|min:0',
+            'items.*.mtr50' => 'nullable|numeric|min:0',
+            'items.*.mtr100' => 'nullable|numeric|min:0',
+            'items.*.packingCode' => 'nullable|string|max:200',
+            // Tax / CD Flag / Price / Delivery Point — chosen by the END USER at checkout
+            // (one choice for the whole cart; copied onto every line).
+            ...$this->endUserItemOptionRules($request),
         ]);
 
         $orderCustomer = $this->resolveOracleCustomer((string) $v['oracleCustomerId'], $caller);
@@ -474,10 +542,36 @@ class OrderController extends Controller
                 $qty = (float) $item['qty'];
                 $pricePerUnit = (float) ($product->Price ?? 0);
 
-                $details = [];
-                if (!empty($item['piecesOfLength'])) { $details['PiecesOfLength'] = $item['piecesOfLength']; }
-                if (!empty($item['uom'])) { $details['UOM'] = $item['uom']; }
-                if (!empty($item['remarks'])) { $details['Remarks'] = $item['remarks']; }
+                $details = $this->endUserOptionDetails(array_merge($item, ['deliveryPoint' => $v['deliveryPoint'] ?? null]));
+                if (!empty($item['piecesOfLength'])) {
+                    $details['PiecesOfLength'] = $item['piecesOfLength'];
+                }
+                if (!empty($item['uom'])) {
+                    $details['UOM'] = $item['uom'];
+                }
+                if (!empty($item['remarks'])) {
+                    $details['Remarks'] = $item['remarks'];
+                }
+
+                // Requested meters. Blouse: qty × Mtr per Qty.
+                // Dhoti / Shirting / Suiting: 50-pcs cases × metres + 100-pcs cases × metres.
+                if (isset($item['mtrPerQty'])) {
+                    $details['MtrPerQty'] = (float) $item['mtrPerQty'];
+                    $details['RequestedMtr'] = round((int) $item['qty'] * (float) $item['mtrPerQty'], 2);
+                } elseif (isset($item['qty50']) || isset($item['qty100'])) {
+                    $q50 = (int) ($item['qty50'] ?? 0);
+                    $q100 = (int) ($item['qty100'] ?? 0);
+                    $m50 = (float) ($item['mtr50'] ?? 0);
+                    $m100 = (float) ($item['mtr100'] ?? 0);
+                    $details['Qty50'] = $q50;
+                    $details['Qty100'] = $q100;
+                    $details['Mtr50'] = $m50;
+                    $details['Mtr100'] = $m100;
+                    $details['RequestedMtr'] = round($q50 * $m50 + $q100 * $m100, 2);
+                }
+                if (!empty($item['packingCode'])) {
+                    $details['PackingCode'] = trim((string) $item['packingCode']);
+                }
                 $details['OracleProductId'] = (string) ($item['oracleProduct']['id'] ?? '');
                 $details['SortNo'] = $product->SortNo;
                 $details['ShadeNo'] = $product->ShadeNo;
@@ -486,6 +580,7 @@ class OrderController extends Controller
                 $details['CustomerName'] = $orderCustomer->Name;
 
                 $order = $this->createOrderWithUniqueCode([
+                    '_AreaCode' => $this->resolveAreaCode($v['areaCode'] ?? null, $orderCustomer),
                     'CustomerId' => $orderCustomer->Id,
                     'ProductId' => $product->Id,
                     'Category' => $product->Category,
@@ -503,10 +598,13 @@ class OrderController extends Controller
                 ]);
 
                 try {
-                    app(SaleOrderService::class)->stageOrder($order, $product, $orderCustomer, $caller, $cartRef, $v['notes'] ?? null);
+                    // One ERP header per Price (header MARKETCODE): lines with different prices go to different headers.
+                    $lineRef = $cartRef . (!empty($item['priceListCode']) ? '-' . $item['priceListCode'] : '');
+                    app(SaleOrderService::class)->stageOrder($order, $product, $orderCustomer, $caller, $lineRef, $v['notes'] ?? null);
                 } catch (\Throwable $e) {
                     Log::warning('stageOrder failed on cart order creation — will retry at allocation time', [
-                        'orderId' => $order->Id, 'error' => $e->getMessage(),
+                        'orderId' => $order->Id,
+                        'error' => $e->getMessage(),
                     ]);
                 }
                 $created[] = $order;
@@ -518,7 +616,7 @@ class OrderController extends Controller
         foreach ($orders as $order) {
             $this->sendToUsers(
                 $this->adminsForDistrict($orderCustomer->District ?? null),
-                new OrderPlacedAdminMail($order, $caller->role === 'end_user' ? 'End User' : 'Admin')
+                new OrderPlacedAdminMail($order, $caller->role === 'maker' ? 'Maker' : 'Checker')
             );
         }
 
@@ -616,7 +714,7 @@ class OrderController extends Controller
                     $orderDetails['UOM'] = $item['uom'];
                 if (!empty($item['remarks']))
                     $orderDetails['Remarks'] = $item['remarks'];
-                                if (!empty($item['oracleProduct'])) {
+                if (!empty($item['oracleProduct'])) {
                     $orderDetails['OracleProductId'] = (string) ($item['oracleProduct']['id'] ?? '');
                     $orderDetails['SortNo'] = $product->SortNo;
                     $orderDetails['ShadeNo'] = $product->ShadeNo;
@@ -624,6 +722,7 @@ class OrderController extends Controller
                 }
 
                 $order = $this->createOrderWithUniqueCode([
+                    '_AreaCode' => $this->resolveAreaCode(null, $customer),
                     'CustomerId' => $customer->Id,
                     'ProductId' => $product->Id,
                     'Category' => $product->Category,
@@ -650,7 +749,7 @@ class OrderController extends Controller
                 } catch (\Throwable $e) {
                     \Log::warning('stageOrder failed on cart order creation — will retry at allocation time', [
                         'orderId' => $order->Id,
-                        'error'   => $e->getMessage(),
+                        'error' => $e->getMessage(),
                     ]);
                 }
 
@@ -663,7 +762,7 @@ class OrderController extends Controller
             return response()->json(['message' => 'None of the items in your cart are available anymore.'], 422);
         }
 
-        // Flow: CUSTOMER -> Places Order -> CRM creates Order -> Email -> End User + Email -> Admin
+        // Flow: CUSTOMER -> Places Order -> CRM creates Order -> Email -> Maker + Email -> Checker
         // One order (the first) represents the whole cart submission for
         // notification purposes — all lines share the same customer/taluk.
         $firstOrder = $orders[0];
@@ -682,9 +781,354 @@ class OrderController extends Controller
         ], 201);
     }
 
+    /* ───────────── Customer orders: customer -> area Maker (review) -> Checker -> Approver ───────────── */
+
+    private static ?bool $ordersHaveAreaCode = null;
+
+    private function ordersHaveAreaCode(): bool
+    {
+        return self::$ordersHaveAreaCode ??= \Illuminate\Support\Facades\Schema::hasColumn('Orders', 'AreaCode');
+    }
+
+    /** Area codes a MAKER is in charge of (users.AreaCodes: "BOM,BNG" or "ALL"). null = every code, [] = none. */
+    private function makerAreaCodes($user): ?array
+    {
+        $raw = strtoupper(trim((string) ($user->AreaCodes ?? '')));
+        if ($raw === 'ALL') {
+            return null;
+        }
+        return array_values(array_unique(array_filter(array_map('trim', explode(',', $raw)))));
+    }
+
+    /** Makers in charge of an area code (their list contains it, or they have ALL). */
+    private function makersForArea(string $areaCode): \Illuminate\Support\Collection
+    {
+        $areaCode = strtoupper($areaCode);
+        return User::where('role', 'maker')->whereNotNull('email')->get()
+            ->filter(function (User $u) use ($areaCode) {
+                $codes = $this->makerAreaCodes($u);
+                return $codes === null || in_array($areaCode, $codes, true);
+            })->values();
+    }
+
+    /**
+     * POST /api/orders/customer-cart
+     * A customer submits their order. It is created with Status 'maker_review' and the customer's ERP AreaCode,
+     * so only the Maker(s) in charge of that area see it.
+     */
+    public function storeCustomerCart(Request $request)
+    {
+        $caller = $request->user();
+        if (!$caller || $caller->role !== 'customer') {
+            return response()->json(['message' => 'This endpoint is for customer orders only.'], 403);
+        }
+        $customer = Customer::where('UserId', $caller->id)->first();
+        if (!$customer) {
+            return response()->json(['message' => 'No customer profile is linked to this account.'], 422);
+        }
+        if ($customer->Status !== 'approved') {
+            return response()->json(['message' => 'Your account is not yet approved to place orders.'], 403);
+        }
+        if (trim((string) $customer->OracleId) === '') {
+            return response()->json(['message' => 'Your account is not linked to an ERP customer yet. Please contact the sales team.'], 422);
+        }
+
+        $v = $request->validate([
+            'deliveryDate' => 'nullable|date',
+            'notes' => 'nullable|string',
+            'cartRef' => 'nullable|string|max:80',
+            'items' => 'required|array|min:1|max:300',
+            'items.*.oracleProduct' => 'required|array',
+            'items.*.oracleProduct.id' => 'nullable',
+            'items.*.oracleProduct.rowKey' => 'nullable|string|max:64',
+            'items.*.oracleProduct.sortNo' => 'nullable',
+            'items.*.oracleProduct.shadeNo' => 'nullable',
+            'items.*.oracleProduct.name' => 'nullable|string|max:500',
+            'items.*.qty' => 'required|integer|min:1',
+            'items.*.uom' => 'nullable|string|max:50',
+            'items.*.piecesOfLength' => 'nullable|string|max:100',
+            'items.*.remarks' => 'nullable|string|max:500',
+            'items.*.mtrPerQty' => 'nullable|numeric|min:0|max:100000',
+            'items.*.qty50' => 'nullable|integer|min:0',
+            'items.*.qty100' => 'nullable|integer|min:0',
+            'items.*.mtr50' => 'nullable|numeric|min:0',
+            'items.*.mtr100' => 'nullable|numeric|min:0',
+            'items.*.packingCode' => 'nullable|string|max:200',
+        ]);
+
+        $areaCode = $this->resolveAreaCode(null, $customer);
+        if ($areaCode === '') {
+            return response()->json(['message' => 'Your area code is not set in the ERP yet, so the order cannot be routed. Please contact the sales team.'], 422);
+        }
+        $cartRef = $v['cartRef'] ?? ('CART-' . now()->timestamp . '-' . $customer->Id);
+
+        $orders = DB::transaction(function () use ($v, $customer, $caller, $cartRef, $areaCode) {
+            $created = [];
+            foreach ($v['items'] as $item) {
+                $product = $this->resolveOracleProduct($item['oracleProduct'], $caller);
+                $qty = (float) $item['qty'];
+                $pricePerUnit = (float) ($product->Price ?? 0);
+
+                $details = ['GroupRef' => $cartRef, 'CartRef' => $cartRef];
+                if (!empty($item['piecesOfLength'])) {
+                    $details['PiecesOfLength'] = $item['piecesOfLength'];
+                }
+                if (!empty($item['uom'])) {
+                    $details['UOM'] = $item['uom'];
+                }
+                if (!empty($item['remarks'])) {
+                    $details['Remarks'] = $item['remarks'];
+                }
+                // Requested meters. Blouse: qty × Mtr per Qty. Dhoti / Shirting / Suiting: 50-pcs cases + 100-pcs cases.
+                if (isset($item['mtrPerQty'])) {
+                    $details['MtrPerQty'] = (float) $item['mtrPerQty'];
+                    $details['RequestedMtr'] = round((int) $item['qty'] * (float) $item['mtrPerQty'], 2);
+                } elseif (isset($item['qty50']) || isset($item['qty100'])) {
+                    $q50 = (int) ($item['qty50'] ?? 0);
+                    $q100 = (int) ($item['qty100'] ?? 0);
+                    $m50 = (float) ($item['mtr50'] ?? 0);
+                    $m100 = (float) ($item['mtr100'] ?? 0);
+                    $details['Qty50'] = $q50;
+                    $details['Qty100'] = $q100;
+                    $details['Mtr50'] = $m50;
+                    $details['Mtr100'] = $m100;
+                    $details['RequestedMtr'] = round($q50 * $m50 + $q100 * $m100, 2);
+                }
+                if (!empty($item['packingCode'])) {
+                    $details['PackingCode'] = trim((string) $item['packingCode']);
+                }
+                $details['OracleProductId'] = (string) ($item['oracleProduct']['id'] ?? '');
+                $details['SortNo'] = $product->SortNo;
+                $details['ShadeNo'] = $product->ShadeNo;
+                $details['ProductName'] = $product->Name;
+                $details['OracleCustomerId'] = (string) $customer->OracleId;
+                $details['CustomerName'] = $customer->Name;
+
+                $created[] = $this->createOrderWithUniqueCode([
+                    '_AreaCode' => $areaCode,
+                    'CustomerId' => $customer->Id,
+                    'ProductId' => $product->Id,
+                    'Category' => $product->Category,
+                    'SubType' => $product->SubType,
+                    'Quantity' => $item['qty'],
+                    'PricePerUnit' => $pricePerUnit,
+                    'DiscountPct' => 0,
+                    'TotalAmount' => round($qty * $pricePerUnit, 2),
+                    'Status' => 'maker_review',
+                    'PaymentStatus' => 'unpaid',
+                    'DeliveryDate' => $v['deliveryDate'] ?? null,
+                    'Notes' => $v['notes'] ?? null,
+                    'CreatedBy' => $caller->id,
+                    'OrderDetails' => $details,
+                ]);
+            }
+            return $created;
+        });
+
+        // Tell the Maker(s) in charge of this area code.
+        $this->sendToUsers($this->makersForArea($areaCode), new OrderPlacedEndUserMail($orders[0]));
+
+        return response()->json([
+            'message' => count($orders) . ' item(s) sent to your sales officer for review.',
+            'count' => count($orders),
+        ], 201);
+    }
+
+    /** GET /api/customer-orders/count — how many customer orders wait for THIS maker's review (sidebar red number). */
+    public function customerOrdersCount(Request $request)
+    {
+        $caller = $request->user();
+        abort_unless($caller && $caller->role === 'maker', 403, 'Only makers can review customer orders.');
+        if (!$this->ordersHaveAreaCode()) {
+            return response()->json(['count' => 0]);
+        }
+
+        $codes = $this->makerAreaCodes($caller);
+        $q = Order::where('Status', 'maker_review');
+        if ($codes !== null) {
+            if (empty($codes)) {
+                return response()->json(['count' => 0]);
+            }
+            $q->whereIn(DB::raw('UPPER(AreaCode)'), $codes);
+        }
+
+        // One count per cart (the same grouping the review panel shows), not per product line.
+        $refs = [];
+        foreach ($q->get() as $o) {
+            $d = (array) ($o->OrderDetails ?? []);
+            $refs[(string) ($d['GroupRef'] ?? ('ORDER-' . $o->Id))] = true;
+        }
+
+        return response()->json(['count' => count($refs)]);
+    }
+
+    /** GET /api/customer-orders — customer orders waiting for THIS maker (their area codes), grouped per cart. */
+    public function customerOrdersForReview(Request $request)
+    {
+        $caller = $request->user();
+        abort_unless($caller && $caller->role === 'maker', 403, 'Only makers can review customer orders.');
+        if (!$this->ordersHaveAreaCode()) {
+            return response()->json([]);
+        }
+
+        $codes = $this->makerAreaCodes($caller);
+        $q = Order::with(['customer', 'product'])->where('Status', 'maker_review');
+        if ($codes !== null) {
+            if (empty($codes)) {
+                return response()->json([]);
+            }
+            $q->whereIn(DB::raw('UPPER(AreaCode)'), $codes);
+        }
+
+        $groups = [];
+        $reviewOrders = $q->orderBy('CreatedAt')->get();
+        \App\Services\CustomerCodeResolver::preload($reviewOrders->map(
+            fn ($x) => $x->customer->OracleId ?? (((array) ($x->OrderDetails ?? []))['OracleCustomerId'] ?? null)
+        ));
+        foreach ($reviewOrders as $o) {
+            $d = (array) ($o->OrderDetails ?? []);
+            $ref = (string) ($d['GroupRef'] ?? ('ORDER-' . $o->Id));
+            if (!isset($groups[$ref])) {
+                $groups[$ref] = [
+                    'groupRef' => $ref,
+                    'customerName' => $o->customer->Name ?? ($d['CustomerName'] ?? ''),
+                    'customerNumberId' => (string) ($o->customer->OracleId ?? ($d['OracleCustomerId'] ?? '')),
+                    'customerCode' => (string) (\App\Services\CustomerCodeResolver::forOracleId($o->customer->OracleId ?? ($d['OracleCustomerId'] ?? null)) ?? ''),
+                    'areaCode' => $o->AreaCode,
+                    'requestedDate' => $o->DeliveryDate ? substr((string) $o->DeliveryDate, 0, 10) : null,
+                    'notes' => $o->Notes,
+                    'placedAt' => (string) $o->CreatedAt,
+                    'items' => [],
+                ];
+            }
+            $groups[$ref]['items'][] = [
+                'id' => $o->Id,
+                'code' => $o->Code,
+                'productName' => $d['ProductName'] ?? ($o->product->Name ?? ''),
+                'subType' => $o->SubType,
+                'sortNo' => $d['SortNo'] ?? null,
+                'shadeNo' => $d['ShadeNo'] ?? null,
+                'qty' => $o->Quantity,
+                'uom' => $d['UOM'] ?? null,
+                'mtrPerQty' => $d['MtrPerQty'] ?? null,
+                'qty50' => $d['Qty50'] ?? null,
+                'qty100' => $d['Qty100'] ?? null,
+                'mtr50' => $d['Mtr50'] ?? null,
+                'mtr100' => $d['Mtr100'] ?? null,
+                'requestedMtr' => $d['RequestedMtr'] ?? null,
+                'remarks' => $d['Remarks'] ?? null,
+            ];
+        }
+
+        return response()->json(array_values($groups));
+    }
+
+    /**
+     * POST /api/customer-orders/approve
+     * The area Maker fills Tax / Payment / CD Flag / Price per line (+ one Delivery Point) and approves.
+     * Orders become 'pending' = they appear for the Checker (Marketing Review) and then the Approver.
+     */
+    public function approveCustomerOrders(Request $request)
+    {
+        $caller = $request->user();
+        abort_unless($caller && $caller->role === 'maker', 403, 'Only makers can approve customer orders.');
+
+        $v = $request->validate([
+            'items' => 'required|array|min:1|max:300',
+            'items.*.id' => 'required|integer',
+            'items.*.taxTemplate' => 'required|string|in:' . implode(',', AllocationController::TAX_TEMPLATE_CODES),
+            'items.*.paymentMethod' => 'required|string|in:' . implode(',', self::PAYMENT_METHOD_CODES),
+            'items.*.cdFlag' => 'required|boolean',
+            'items.*.priceListCode' => 'required|string|max:50',
+            // Maker may edit the Requested Qty before approving — the edited qty is what the Checker gets.
+            'items.*.qty' => 'nullable|integer|min:1',
+            'items.*.qty50' => 'nullable|integer|min:0',
+            'items.*.qty100' => 'nullable|integer|min:0',
+            'deliveryPoint' => 'nullable|string|max:500',
+        ]);
+
+        $codes = $this->makerAreaCodes($caller);
+        $orders = Order::with(['customer', 'product'])
+            ->whereIn('Id', collect($v['items'])->pluck('id')->all())
+            ->get()->keyBy('Id');
+
+        foreach ($v['items'] as $item) {
+            $o = $orders->get($item['id']);
+            if (!$o || $o->Status !== 'maker_review') {
+                return response()->json(['message' => 'Some of these orders are no longer waiting for review. Please refresh.'], 422);
+            }
+            if ($codes !== null && !in_array(strtoupper((string) $o->AreaCode), $codes, true)) {
+                return response()->json(['message' => 'You can only approve orders from your own area codes.'], 403);
+            }
+        }
+
+        DB::transaction(function () use ($v, $orders, $caller) {
+            foreach ($v['items'] as $item) {
+                $o = $orders->get($item['id']);
+                $details = array_merge(
+                    (array) ($o->OrderDetails ?? []),
+                    $this->endUserOptionDetails(array_merge($item, ['deliveryPoint' => $v['deliveryPoint'] ?? null])),
+                    ['MakerApprovedBy' => $caller->id, 'MakerApprovedByName' => $caller->name, 'MakerApprovedAt' => now()->toDateTimeString()]
+                );
+
+                // Requested Qty edited by the Maker -> save it (and the split / Mtr that depend on it).
+                $isSplit = isset($details['Qty50']) || isset($details['Qty100']);
+                $newQty = null;
+                if ($isSplit && (isset($item['qty50']) || isset($item['qty100']))) {
+                    $q50 = (int) ($item['qty50'] ?? 0);
+                    $q100 = (int) ($item['qty100'] ?? 0);
+                    $newQty = $q50 + $q100;
+                    if ($newQty < 1) {
+                        abort(422, 'Requested Qty must be at least 1.');
+                    }
+                    $details['Qty50'] = $q50;
+                    $details['Qty100'] = $q100;
+                    $details['RequestedMtr'] = round($q50 * (float) ($details['Mtr50'] ?? 0) + $q100 * (float) ($details['Mtr100'] ?? 0), 2);
+                } elseif (!$isSplit && isset($item['qty'])) {
+                    $newQty = (int) $item['qty'];
+                    if (isset($details['MtrPerQty'])) {
+                        $details['RequestedMtr'] = round($newQty * (float) $details['MtrPerQty'], 2);
+                    }
+                }
+                if ($newQty !== null && $newQty !== (int) $o->Quantity) {
+                    $details['QtyEditedByMaker'] = true;
+                    $details['CustomerRequestedQty'] = $details['CustomerRequestedQty'] ?? (int) $o->Quantity;
+                    $o->Quantity = $newQty;
+                    $o->TotalAmount = round($newQty * (float) $o->PricePerUnit * (1 - ((float) $o->DiscountPct) / 100), 2);
+                }
+                $o->OrderDetails = $details;
+                $o->Status = 'pending';
+                $o->save();
+            }
+        });
+
+        // ERP staging, one header per Price (same as the Maker's own cart). Never blocks the approval.
+        foreach ($v['items'] as $item) {
+            $o = $orders->get($item['id']);
+            try {
+                $ref = (string) (((array) $o->OrderDetails)['GroupRef'] ?? $o->Code);
+                app(SaleOrderService::class)->stageOrder($o, $o->product, $o->customer, $caller, $ref . '-' . $item['priceListCode'], $o->Notes);
+            } catch (\Throwable $e) {
+                Log::warning('stageOrder failed on maker approval — will retry at allocation time', ['orderId' => $o->Id, 'error' => $e->getMessage()]);
+            }
+        }
+
+        // Maker -> Checker
+        $first = $orders->first();
+        $this->sendToUsers(
+            $this->adminsForDistrict($first->customer->District ?? null),
+            new OrderPlacedAdminMail($first, 'Maker')
+        );
+
+        return response()->json(['message' => count($v['items']) . ' order line(s) approved and sent to the Checker.']);
+    }
+
     /** PUT /api/orders/{id} */
     public function update(Request $request, $id)
     {
+        if (request()->user() && request()->user()->role === 'admin') {
+            return response()->json(['message' => 'Admin is read-only.'], 403);
+        }
         $order = Order::find($id);
 
         if (!$order) {
@@ -706,19 +1150,19 @@ class OrderController extends Controller
 
         // Same final-approval gate as updateStatus() — this generic PUT is
         // also how Add Order finalizes a placed enquiry, so it needs the
-        // same Marketing Head (system_admin) restriction.
-        if (($validated['status'] ?? null) === 'approved' && (!$caller || $caller->role !== 'system_admin')) {
+        // same Marketing Head (approver) restriction.
+        if (($validated['status'] ?? null) === 'approved' && (!$caller || $caller->role !== 'approver')) {
             return response()->json([
-                'message' => 'Only the Marketing Head (System Admin) can give final approval on a sales order.',
+                'message' => 'Only the Marketing Head (Approver) can give final approval on a sales order.',
             ], 403);
         }
 
-        // Same allocation guard as updateStatus(): System Admin can only
-        // give final approval once Admin has actually allocated stock to
+        // Same allocation guard as updateStatus(): Approver can only
+        // give final approval once Checker has actually allocated stock to
         // this order in Marketing Review. Without this, AddOrder.jsx's
-        // "finalize enquiry" submit (PUT /orders/{id}) lets System Admin
+        // "finalize enquiry" submit (PUT /orders/{id}) lets Approver
         // set status="approved" the moment THEY are the one filling in
-        // Add Order — completely skipping Admin's allocation step. This
+        // Add Order — completely skipping Checker's allocation step. This
         // was the second, unguarded route to the same bug fixed on
         // updateStatus() last time; PUT /orders/{id} and
         // PATCH /orders/{id}/status both need the check.
@@ -729,19 +1173,19 @@ class OrderController extends Controller
                 ->exists();
             if (!$hasAllocation) {
                 return response()->json([
-                    'message' => 'This order has no stock allocated yet — it must go through Marketing Review (Admin allocation) first.',
+                    'message' => 'This order has no stock allocated yet — it must go through Marketing Review (Checker allocation) first.',
                 ], 422);
             }
         }
 
         // ERP hand-off (O2C Step 4, "Transfer to ERP") is a Marketing Head
-        // / System Admin-only action — Marketing can review and allocate,
+        // / Approver-only action — Marketing can review and allocate,
         // but pushing the approved Sales Order into ERP is reserved for
-        // System Admin, matching the Final Approval screen in the O2C scope.
+        // Approver, matching the Final Approval screen in the O2C scope.
         if (isset($validated['orderDetails']['ErpSynced']) && $validated['orderDetails']['ErpSynced']) {
-            if (!$caller || $caller->role !== 'system_admin') {
+            if (!$caller || $caller->role !== 'approver') {
                 return response()->json([
-                    'message' => 'Only the System Admin can transfer an approved order to ERP.',
+                    'message' => 'Only the Approver can transfer an approved order to ERP.',
                 ], 403);
             }
             if ($order->Status !== 'approved') {
@@ -814,6 +1258,9 @@ class OrderController extends Controller
     /** DELETE /api/orders/{id} */
     public function destroy($id)
     {
+        if (request()->user() && request()->user()->role === 'admin') {
+            return response()->json(['message' => 'Admin is read-only.'], 403);
+        }
         $order = Order::find($id);
 
         if (!$order) {
@@ -832,7 +1279,7 @@ class OrderController extends Controller
      * Order Enquiry step 1: before anyone can approve a freshly-submitted
      * enquiry (Status = 'pending'), it has to be assigned to whoever is
      * going to handle it — usually the caller themselves ("Assign to me").
-     * Admin / System Admin can also hand it to a specific staff member by
+     * Checker / Approver can also hand it to a specific staff member by
      * passing assignedTo explicitly. Only valid starting from 'pending' —
      * an enquiry that's already assigned/approved doesn't get reassigned
      * from this screen (avoids two people fighting over the same order).
@@ -846,7 +1293,7 @@ class OrderController extends Controller
         }
 
         $caller = $request->user();
-        $allowedRoles = ['admin', 'system_admin', 'end_user'];
+        $allowedRoles = ['checker', 'approver', 'maker'];
         if (!$caller || !in_array($caller->role, $allowedRoles, true)) {
             return response()->json(['message' => 'Not permitted to assign enquiries.'], 403);
         }
@@ -865,17 +1312,17 @@ class OrderController extends Controller
             'AssignedAt' => now(),
         ]);
 
-        // NOTE: System Admin is intentionally NOT notified here. Assigning
-        // an enquiry to yourself is just the first step of Admin's own
+        // NOTE: Approver is intentionally NOT notified here. Assigning
+        // an enquiry to yourself is just the first step of Checker's own
         // review (before Add Order details / Marketing Review allocation
-        // have even happened) — the order has not been approved by Admin
-        // yet, so it must not reach System Admin at this point.
+        // have even happened) — the order has not been approved by Checker
+        // yet, so it must not reach Approver at this point.
         //
-        // The correct "Admin -> System Admin" hand-off happens only once
-        // Admin actually allocates stock in Marketing Review and clicks
+        // The correct "Checker -> Approver" hand-off happens only once
+        // Checker actually allocates stock in Marketing Review and clicks
         // Approval — see AllocationController@store /
         // notifySystemAdminsOfAllocation(), which is the single place
-        // System Admin is emailed/receives visibility on an order.
+        // Approver is emailed/receives visibility on an order.
 
         return response()->json($order->load(['customer', 'product', 'assignee']));
     }
@@ -895,18 +1342,18 @@ class OrderController extends Controller
         // O2C Step 4 — "Inquiry approval and SO creation in ERP": Marketing
         // (admin) reviews/allocates and places the enquiry, but the FINAL
         // approval that turns it into a real Sales Order is reserved for
-        // the Marketing Head, modelled here as the 'system_admin' role.
+        // the Marketing Head, modelled here as the 'approver' role.
         // Until this gate, the enquiry sits in the Marketing Head's
         // "Pending Final Approvals" queue (see OrderEnquiry.jsx).
-               $caller = $request->user();
-        if ($validated['status'] === 'approved' && (!$caller || $caller->role !== 'system_admin')) {
+        $caller = $request->user();
+        if ($validated['status'] === 'approved' && (!$caller || $caller->role !== 'approver')) {
             return response()->json([
-                'message' => 'Only the Marketing Head (System Admin) can give final approval on a sales order.',
+                'message' => 'Only the Marketing Head (Approver) can give final approval on a sales order.',
             ], 403);
         }
 
-        // Server-side enforcement of the same rule: System Admin can only
-        // give final approval once Admin has actually allocated stock to
+        // Server-side enforcement of the same rule: Approver can only
+        // give final approval once Checker has actually allocated stock to
         // this order in Marketing Review. Without this, a direct API call
         // (or a stale frontend) could still approve an order with 0
         // allocated, same bug as the Order Enquiry loophole above.
@@ -917,7 +1364,7 @@ class OrderController extends Controller
                 ->exists();
             if (!$hasAllocation) {
                 return response()->json([
-                    'message' => 'This order has no stock allocated yet — it must go through Marketing Review (Admin allocation) first.',
+                    'message' => 'This order has no stock allocated yet — it must go through Marketing Review (Checker allocation) first.',
                 ], 422);
             }
         }
@@ -969,7 +1416,7 @@ class OrderController extends Controller
         }
 
         $caller = $request->user();
-        if (!$caller || !in_array($caller->role, ['admin', 'system_admin', 'end_user'], true)) {
+        if (!$caller || !in_array($caller->role, ['checker', 'approver', 'maker'], true)) {
             return response()->json(['message' => 'Not permitted to reject enquiries.'], 403);
         }
 
@@ -1074,7 +1521,7 @@ class OrderController extends Controller
      * PATCH /api/orders/{id}/release-hold
      * Body: { note? }
      *
-     * Marketing/System Admin explicitly clears a credit/discount hold
+     * Marketing/Approver explicitly clears a credit/discount hold
      * (e.g. after the customer pays down their overdue balance, or a
      * manager approves an exception) so the order can be dispatched.
      */
@@ -1086,7 +1533,7 @@ class OrderController extends Controller
         }
 
         $caller = $request->user();
-        if (!$caller || !in_array($caller->role, ['admin', 'system_admin'], true)) {
+        if (!$caller || !in_array($caller->role, ['checker', 'approver'], true)) {
             return response()->json(['message' => 'Not permitted to release a hold.'], 403);
         }
 
@@ -1156,13 +1603,13 @@ class OrderController extends Controller
     }
 
     /**
-     * End User(s) (role = end_user) covering the given Taluk. Falls back to
-     * every End User if none are specifically assigned to that Taluk, so an
+     * Maker(s) (role = maker) covering the given Taluk. Falls back to
+     * every Maker if none are specifically assigned to that Taluk, so an
      * order never silently goes un-notified.
      */
     private function endUsersForTaluk(?string $taluk): \Illuminate\Support\Collection
     {
-        $endUsers = User::where('role', 'end_user')->whereNotNull('email')->get();
+        $endUsers = User::where('role', 'maker')->whereNotNull('email')->get();
 
         if (!$taluk) {
             return $endUsers;
@@ -1176,28 +1623,19 @@ class OrderController extends Controller
     }
 
     /**
-     * Admin(s) (role = admin) covering the given District. Falls back to
-     * every Admin if none are specifically assigned to that District.
+     * Checker(s) (role = admin) covering the given District. Falls back to
+     * every Checker if none are specifically assigned to that District.
      */
     private function adminsForDistrict(?string $district): \Illuminate\Support\Collection
     {
-        $admins = User::where('role', 'admin')->whereNotNull('email')->get();
-
-        if (!$district) {
-            return $admins;
-        }
-
-        $matched = $admins->filter(function (User $user) use ($district) {
-            return in_array($district, (array) $user->district, true);
-        });
-
-        return $matched->isNotEmpty() ? $matched : $admins;
+        // Every Checker gets the mail, because Checkers no longer have a State / District.
+        return User::where('role', 'checker')->whereNotNull('email')->get();
     }
 
-    /** Every System Admin (role = system_admin) with an email on file. */
+    /** Every Approver (role = approver) with an email on file. */
     private function systemAdmins(): \Illuminate\Support\Collection
     {
-        return User::where('role', 'system_admin')->whereNotNull('email')->get();
+        return User::where('role', 'approver')->whereNotNull('email')->get();
     }
 
     /**
@@ -1237,8 +1675,8 @@ class OrderController extends Controller
      * PATCH /api/orders/{id}/payment-due
      *
      * Manually reassign a bill's payment due date — e.g. a customer asks
-     * for more time. Callable by Admin, System Admin, Super Admin, or the
-     * End User (Field Officer) who owns/created the order, per the
+     * for more time. Callable by Checker, Approver, Admin, or the
+     * Maker (Field Officer) who owns/created the order, per the
      * business rule that the time limit is "assigned by specific (end
      * user, admin)". Accepts either an explicit new date or a fresh term
      * length in days from today.
@@ -1252,7 +1690,7 @@ class OrderController extends Controller
         }
 
         $caller = $request->user();
-        $allowedRoles = ['admin', 'system_admin', 'super_admin', 'end_user'];
+        $allowedRoles = ['checker', 'approver', 'admin', 'maker'];
         if (!$caller || !in_array($caller->role, $allowedRoles, true)) {
             return response()->json(['message' => 'Not permitted to change the payment due date.'], 403);
         }
@@ -1306,7 +1744,7 @@ class OrderController extends Controller
         }
 
         $caller = $request->user();
-        if (!$caller || !in_array($caller->role, ['admin', 'system_admin'], true)) {
+        if (!$caller || !in_array($caller->role, ['checker', 'approver'], true)) {
             return response()->json(['message' => 'Not permitted to record a payment.'], 403);
         }
 
@@ -1337,7 +1775,7 @@ class OrderController extends Controller
         return response()->json($order->fresh(['customer', 'product']));
     }
 
-        // ── Oracle → local hand-off ──
+    // ── Oracle → local hand-off ──
     // Keep in sync with $typeMap in ProductController@index.
     private const ORACLE_TYPE_MAP = [
         'BLW' => 'Blouse',
@@ -1351,9 +1789,9 @@ class OrderController extends Controller
     {
         // NOT trimmed on purpose: they must match Oracle byte-for-byte.
         $oracleId = (string) ($op['id'] ?? '');
-        $sortNo   = (string) ($op['sortNo'] ?? '');
-        $shadeNo  = (string) ($op['shadeNo'] ?? '');
-        $rowKey   = trim((string) ($op['rowKey'] ?? ''));
+        $sortNo = (string) ($op['sortNo'] ?? '');
+        $shadeNo = (string) ($op['shadeNo'] ?? '');
+        $rowKey = trim((string) ($op['rowKey'] ?? ''));
 
         if ($oracleId === '' || $sortNo === '') {
             abort(422, 'A product in the cart has incomplete details. Please remove it and add it again.');
@@ -1363,10 +1801,12 @@ class OrderController extends Controller
             ->table('PRODUCT as p')
             ->join('FULLITEMKEYDECODER as f', function ($join) {
                 $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
-                     ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
+                    ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
             })
             ->where('p.ABSUNIQUEID', $oracleId)
+            ->whereNull('p.FINALDATE')   // block products whose production has stopped
             ->where('f.SUBCODE01', $sortNo)
+            ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), \App\Http\Controllers\Api\ProductController::ALLOWED_ITEM_TYPES)   // NEW
             ->whereIn('p.FIRSTUSERGRPCODE', array_keys(self::ORACLE_TYPE_MAP))
             ->select(
                 'p.ABSUNIQUEID as id',
@@ -1383,10 +1823,10 @@ class OrderController extends Controller
         }
 
         $rows = $q->get();
-        $keyOf = fn ($r) => md5(implode('|', [$r->id, $r->type_code, $r->sort_no, $r->shade_no, $r->name]));
+        $keyOf = fn($r) => md5(implode('|', [$r->id, $r->type_code, $r->sort_no, $r->shade_no, $r->name]));
 
         $row = $rowKey !== ''
-            ? $rows->first(fn ($r) => $keyOf($r) === $rowKey)
+            ? $rows->first(fn($r) => $keyOf($r) === $rowKey)
             : $rows->first();
 
         if (!$row) {
@@ -1404,18 +1844,18 @@ class OrderController extends Controller
 
         try {
             return Product::create([
-                'Code'          => $code,
+                'Code' => $code,
                 'OrderItemCode' => $row->order_item_code !== null ? mb_substr((string) $row->order_item_code, 0, 150) : null,
-                'SortNo'        => mb_substr((string) $row->sort_no, 0, 50),
-                'ShadeNo'   => $row->shade_no !== null ? mb_substr((string) $row->shade_no, 0, 50) : null,
-                'Name'      => mb_substr((string) $row->name, 0, 191),
-                'Category'  => 'cloth',
-                'SubType'   => self::ORACLE_TYPE_MAP[$row->type_code] ?? 'Others',
-                'Color'     => '#FFFFFF',
-                'Price'     => 0,   // Oracle feed carries no price — Marketing sets it on review
-                'Quantity'  => 0,   // stock is not synced from Oracle
-                'Quality'   => 'Standard',
-                'Status'    => 'active',
+                'SortNo' => mb_substr((string) $row->sort_no, 0, 50),
+                'ShadeNo' => $row->shade_no !== null ? mb_substr((string) $row->shade_no, 0, 50) : null,
+                'Name' => mb_substr((string) $row->name, 0, 191),
+                'Category' => 'cloth',
+                'SubType' => self::ORACLE_TYPE_MAP[$row->type_code] ?? 'Others',
+                'Color' => '#FFFFFF',
+                'Price' => 0,   // Oracle feed carries no price — Marketing sets it on review
+                'Quantity' => 0,   // stock is not synced from Oracle
+                'Quality' => 'Standard',
+                'Status' => 'active',
                 'CreatedBy' => $caller->id ?? null,
             ]);
         } catch (\Illuminate\Database\QueryException $e) {
@@ -1425,6 +1865,189 @@ class OrderController extends Controller
             }
             return $product;
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    //  END-USER ORDER OPTIONS  (Tax / CD Flag / Price / Delivery Point)
+    // ─────────────────────────────────────────────────────────────
+
+    /**
+     * Validation rules for the four fields the END USER picks at checkout.
+     * Tax, CD Flag and Price are mandatory for a maker; Delivery Point is
+     * optional because some customers have no address on file (shown as "-").
+     */
+
+    /** Payment method codes the end user can choose (must match PAYMENT_METHODS in orderOptions.js). */
+    public const PAYMENT_METHOD_CODES = [
+        '001',
+        '01',
+        '09',
+        '010',
+        '014',
+        '015',
+        '109',
+        '110',
+        '041',
+        '051',
+        '052',
+        'C07',
+        'S12',
+        '053',
+        'B00',
+        'Y61',
+        '003',
+        '112',
+        'R10',
+        'D25',
+    ];
+
+    private function endUserOptionRules(Request $request): array
+    {
+        $req = ($request->user() && $request->user()->role === 'maker') ? 'required' : 'nullable';
+
+        return [
+            'taxTemplate' => $req . '|string|in:' . implode(',', AllocationController::TAX_TEMPLATE_CODES),
+            'paymentMethod' => $req . '|string|in:' . implode(',', self::PAYMENT_METHOD_CODES),
+            'cdFlag' => $req . '|boolean',
+            'priceListCode' => $req . '|string|max:50',
+            'deliveryPoint' => 'nullable|string|max:500',
+        ];
+    }
+
+    /** Per-LINE Tax / CD Flag / Price (each garment type has its own) + one cart-level Delivery Point. */
+    private function endUserItemOptionRules(Request $request): array
+    {
+        $req = ($request->user() && $request->user()->role === 'maker') ? 'required' : 'nullable';
+
+        return [
+            'items.*.taxTemplate' => $req . '|string|in:' . implode(',', AllocationController::TAX_TEMPLATE_CODES),
+            'items.*.paymentMethod' => $req . '|string|in:' . implode(',', self::PAYMENT_METHOD_CODES),
+            'items.*.cdFlag' => $req . '|boolean',
+            'items.*.priceListCode' => $req . '|string|max:50',
+            'deliveryPoint' => 'nullable|string|max:500',
+        ];
+    }
+
+    /** The end user's choices, in the shape stored on Orders.OrderDetails. */
+    private function endUserOptionDetails(array $v): array
+    {
+        $d = [];
+        if (!empty($v['taxTemplate'])) {
+            $d['TaxTemplate'] = (string) $v['taxTemplate'];
+        }
+        if (isset($v['paymentMethod']) && trim((string) $v['paymentMethod']) !== '') {
+            $d['PaymentMethod'] = trim((string) $v['paymentMethod']);
+        }
+        if (array_key_exists('cdFlag', $v) && $v['cdFlag'] !== null && $v['cdFlag'] !== '') {
+            $d['CdFlag'] = filter_var($v['cdFlag'], FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
+        }
+        if (!empty($v['priceListCode'])) {
+            $d['PriceListCode'] = (string) $v['priceListCode'];
+        }
+        if (isset($v['deliveryPoint']) && trim((string) $v['deliveryPoint']) !== '') {
+            $d['DeliveryPoint'] = trim((string) $v['deliveryPoint']);
+        }
+        return $d;
+    }
+
+    /**
+     * GET /api/order-options/{oracleCustomerId}
+     *
+     * Feeds the end user's checkout dropdowns once a customer is chosen:
+     *   deliveryPoints  — ADDRESS.ADDRESSLINE2 values for this customer (see deliveryPointsFor)
+     *   priceListCodes  — Price dropdown (Oracle PRICELIST, TLODOM / DOMESTIC)
+     */
+    public function orderOptions(Request $request, string $oracleCustomerId)
+    {
+        $caller = $request->user();
+        abort_unless($caller && in_array($caller->role, ['maker', 'checker', 'approver', 'admin'], true), 403, 'Not permitted.');
+
+        return response()->json([
+            'deliveryPoints' => $this->deliveryPointsFor(trim($oracleCustomerId)),
+            'priceListCodes' => $this->priceListCodes(),
+        ]);
+    }
+
+    /**
+     * Delivery points for one customer, straight from Oracle:
+     *   1. ORDERPARTNER.ORDERBUSINESSPARTNERNUMBERID  (rows for this customer)
+     *   2. -> BUSINESSPARTNER.NUMBERID  -> take its ABSUNIQUEID
+     *   3. -> ADDRESS.UNIQUEID = ABSUNIQUEID  -> take ADDRESSLINE2 of every matching row
+     * One ADDRESSLINE2 per distinct address. No address (or Oracle unreachable) -> [].
+     *
+     * @return string[]
+     */
+    private function deliveryPointsFor(string $numberId): array
+    {
+        if ($numberId === '') {
+            return [];
+        }
+
+        $upper = fn($row) => array_change_key_case((array) $row, CASE_UPPER);
+
+        try {
+            $conn = DB::connection('oracle');
+
+            // 1. ORDERPARTNER -> ORDERBUSINESSPARTNERNUMBERID
+            $partnerIds = [];
+            foreach ($conn->table('ORDERPARTNER')->where('ORDERBUSINESSPARTNERNUMBERID', $numberId)->select('ORDERBUSINESSPARTNERNUMBERID')->get() as $row) {
+                $v = $upper($row)['ORDERBUSINESSPARTNERNUMBERID'] ?? null;
+                if ($v !== null && trim((string) $v) !== '') {
+                    $partnerIds[trim((string) $v)] = true;
+                }
+            }
+            if (empty($partnerIds)) {
+                return [];
+            }
+
+            // 2. BUSINESSPARTNER.NUMBERID -> ABSUNIQUEID
+            $uniqueIds = [];
+            foreach ($conn->table('BUSINESSPARTNER')->whereIn('NUMBERID', array_keys($partnerIds))->select('NUMBERID', 'ABSUNIQUEID')->get() as $row) {
+                $v = $upper($row)['ABSUNIQUEID'] ?? null;
+                if ($v !== null && trim((string) $v) !== '' && (string) $v !== '0') {
+                    $uniqueIds[trim((string) $v)] = true;
+                }
+            }
+            if (empty($uniqueIds)) {
+                return [];
+            }
+
+            // 3. ADDRESS.UNIQUEID -> "CODE-ADDRESSEE" (e.g. 001-Aarco distributors)
+            $points = [];
+            foreach ($conn->table('ADDRESS')->whereIn('UNIQUEID', array_keys($uniqueIds))->select('UNIQUEID', 'CODE', 'ADDRESSEE')->get() as $row) {
+                $a = $upper($row);
+                $code = trim((string) ($a['CODE'] ?? ''));
+                $name = trim((string) ($a['ADDRESSEE'] ?? ''));
+                $label = $code !== '' && $name !== '' ? $code . ' - ' . $name : ($code !== '' ? $code : $name);
+                if ($label !== '') {
+                    $points[$label] = true;   // keyed -> de-duplicated, order kept
+                }
+            }
+            return array_keys($points);
+        } catch (\Throwable $e) {
+            Log::warning('orderOptions: delivery point lookup failed for ' . $numberId, ['error' => $e->getMessage()]);
+            return [];
+        }
+    }
+
+    /** Price dropdown options (Oracle PRICELIST.CODE) — same list/cache as AllocationController@priceListOptions. */
+    private function priceListCodes(): array
+    {
+        $known = ['TLODOM', 'DOMESTIC'];
+        return Cache::remember('price_list_options', 300, function () use ($known) {
+            try {
+                $codes = [];
+                foreach (DB::connection('oracle')->table('PRICELIST')->whereIn('CODE', $known)->select('CODE')->get() as $row) {
+                    $v = array_change_key_case((array) $row, CASE_UPPER)['CODE'] ?? null;
+                    if ($v !== null && trim((string) $v) !== '') {
+                        $codes[] = trim((string) $v);
+                    }
+                }
+                return $codes ?: $known;
+            } catch (\Throwable $e) {
+                return $known;   // Oracle unreachable — fall back to the known codes
+            }
+        });
     }
 
     /** Verify an Oracle BUSINESSPARTNER, enforce the caller's area, return (creating if needed) its local Customer. */
@@ -1441,28 +2064,9 @@ class OrderController extends Controller
             abort(422, 'This customer could not be found in Oracle.');
         }
 
-        // Same area rule the Oracle customer picker applies (TOWN/DISTRICT
-        // contain the officer's Taluk / District). System Admin unscoped.
+        // Checker / Approver have no area restriction any more.
         $matchedTaluk = null;
         $matchedDistrict = null;
-        if ($caller && in_array($caller->role, ['end_user', 'admin'], true)) {
-            $town = strtoupper((string) $row->town);
-            $dist = strtoupper((string) $row->district);
-
-            if ($caller->role === 'end_user') {
-                foreach ($this->callerAreas($caller, 'Taluk') as $t) {
-                    $u = strtoupper($t);
-                    if ($u !== '' && (str_contains($town, $u) || str_contains($dist, $u))) { $matchedTaluk = $t; break; }
-                }
-            }
-            foreach ($this->callerAreas($caller, 'District') as $d) {
-                $u = strtoupper($d);
-                if ($u !== '' && str_contains($dist, $u)) { $matchedDistrict = $d; break; }
-            }
-            if ($matchedTaluk === null && $matchedDistrict === null) {
-                abort(403, 'This customer is outside your assigned area.');
-            }
-        }
 
         $oracleId = (string) $row->numberid;
 
@@ -1477,18 +2081,18 @@ class OrderController extends Controller
                 $next = $last ? ((int) Str::after($last->Code, 'CUST-')) + 1 : 1;
 
                 return Customer::create([
-                    'Code'        => 'CUST-' . str_pad($next, 3, '0', STR_PAD_LEFT),
-                    'OracleId'    => $oracleId,
-                    'Name'        => mb_substr((string) $row->shortname, 0, 191),
-                    'Phone'       => mb_substr((string) ($row->addressphonenumber ?: '-'), 0, 20),
-                    'Type'        => 'retail',
-                    'District'    => $matchedDistrict ?? (string) ($row->district ?? ''),
-                    'Taluk'       => $matchedTaluk ?? (string) ($row->town ?? ''),
+                    'Code' => 'CUST-' . str_pad($next, 3, '0', STR_PAD_LEFT),
+                    'OracleId' => $oracleId,
+                    'Name' => mb_substr((string) $row->shortname, 0, 191),
+                    'Phone' => mb_substr((string) ($row->addressphonenumber ?: '-'), 0, 20),
+                    'Type' => 'retail',
+                    'District' => $matchedDistrict ?? (string) ($row->district ?? ''),
+                    'Taluk' => $matchedTaluk ?? (string) ($row->town ?? ''),
                     'Outstanding' => 0,
-                    'Status'      => 'approved',
-                    'Notes'       => "Auto-created from Oracle BUSINESSPARTNER {$oracleId}",
-                    'GSTNo'       => $row->taxregistrationnumber ? mb_substr((string) $row->taxregistrationnumber, 0, 15) : null,
-                    'CreatedBy'   => $caller->id ?? null,
+                    'Status' => 'approved',
+                    'Notes' => "Auto-created from Oracle BUSINESSPARTNER {$oracleId}",
+                    'GSTNo' => $row->taxregistrationnumber ? mb_substr((string) $row->taxregistrationnumber, 0, 15) : null,
+                    'CreatedBy' => $caller->id ?? null,
                 ]);
             } catch (\Illuminate\Database\QueryException $e) {
                 $customer = Customer::where('OracleId', $oracleId)->first();
@@ -1504,12 +2108,61 @@ class OrderController extends Controller
         throw new \RuntimeException('Failed to create the customer record.');
     }
 
-    private function generateOrderCode(): string
+    private function generateOrderCode(?string $areaCode = null): string
     {
-        $last = Order::orderByDesc('Id')->first();
-        $nextNumber = $last ? ((int) Str::after($last->Code, 'ORD-')) + 1 : 1001;
+        $prefix = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) $areaCode));
+        if ($prefix === '') {
+            $prefix = 'NA';   // customer has no area code in Oracle
+        }
 
-        return 'ORD-' . $nextNumber;
+        // ONE running number shared by every area (BOM-0001 … BOM-0005, BNG-0006 …).
+        // Old "ORD-xxxx" codes and "…-SL" sale-loss rows are ignored.
+        $max = Order::where('Code', 'like', '%-%')
+            ->where('Code', 'not like', 'ORD-%')
+            ->pluck('Code')
+            ->map(fn($c) => preg_match('/^[A-Za-z0-9]+-(\d+)$/', (string) $c, $m) ? (int) $m[1] : 0)
+            ->max();
+
+        return $prefix . '-' . str_pad((string) (($max ?: 0) + 1), 4, '0', STR_PAD_LEFT);
+    }
+
+    private array $areaCodeCache = [];
+
+    /**
+     * Area code for the order number: the one picked on Product Selection if sent,
+     * otherwise the customer's own ORDERPARTNER.AREACODE in Oracle.
+     */
+    private function resolveAreaCode(?string $requested, Customer $customer): string
+    {
+        $clean = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) $requested));
+        if ($clean !== '') {
+            return $clean;
+        }
+
+        $key = (string) $customer->Id;
+        if (isset($this->areaCodeCache[$key])) {
+            return $this->areaCodeCache[$key];
+        }
+
+        $code = '';
+        if (!empty($customer->OracleId)) {
+            try {
+                $row = DB::connection('oracle')->table('ORDERPARTNER')
+                    ->where('ORDERBUSINESSPARTNERNUMBERID', $customer->OracleId)
+                    ->where('CUSTOMERSUPPLIERTYPE', '1')
+                    ->where('ORDERCATEGORYCODE', 'DOM')
+                    ->whereNotNull('AREACODE')
+                    ->select('AREACODE')
+                    ->first();
+                if ($row) {
+                    $code = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) (array_change_key_case((array) $row, CASE_UPPER)['AREACODE'] ?? '')));
+                }
+            } catch (\Throwable $e) {
+                Log::warning('resolveAreaCode failed for customer ' . $customer->Id, ['error' => $e->getMessage()]);
+            }
+        }
+
+        return $this->areaCodeCache[$key] = $code;
     }
 
     /**
@@ -1536,8 +2189,13 @@ class OrderController extends Controller
      */
     private function createOrderWithUniqueCode(array $attributes, int $maxAttempts = 5): Order
     {
+        $areaCode = $attributes['_AreaCode'] ?? null;
+        unset($attributes['_AreaCode']);
+        if ($areaCode && $areaCode !== 'NA' && $this->ordersHaveAreaCode()) {
+            $attributes['AreaCode'] = strtoupper((string) $areaCode);
+        }
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            $attributes['Code'] = $this->generateOrderCode();
+            $attributes['Code'] = $this->generateOrderCode($areaCode);
             try {
                 return Order::create($attributes);
             } catch (\Illuminate\Database\QueryException $e) {
@@ -1563,76 +2221,102 @@ class OrderController extends Controller
      * Mirrors CustomerController::callerAreas().
      */
     /** PATCH /api/orders/close  Body: { kind: sale_loss|rejected, reason, ids: [] } */
-public function close(Request $request)
-{
-    $caller = $request->user();
-    if (!$caller || !in_array($caller->role, ['admin', 'system_admin'], true)) {
-        return response()->json(['message' => 'Not permitted.'], 403);
-    }
-
-    $v = $request->validate([
-        'kind'   => 'required|in:sale_loss,rejected',
-        'reason' => 'required|string|max:255',
-        'ids'    => 'required|array|min:1',
-        'ids.*'  => 'integer|exists:Orders,Id',
-    ]);
-
-    $orders = Order::whereIn('Id', $v['ids'])->get();
-
-    foreach ($orders as $o) {
-        if (in_array($o->Status, ['dispatched', 'delivered'], true)) {
-            return response()->json(['message' => "{$o->Code} is already {$o->Status}."], 422);
+    public function close(Request $request)
+    {
+        $caller = $request->user();
+        if (!$caller || !in_array($caller->role, ['checker', 'approver'], true)) {
+            return response()->json(['message' => 'Not permitted.'], 403);
         }
-        $line = \App\Models\SaleOrderLine::where('CrmOrderId', $o->Id)->first();
-        if ($line && $line->CrmErpStatus === 'erp_so_created') {
-            return response()->json(['message' => "{$o->Code} is already transferred to ERP."], 422);
-        }
-    }
 
-    $isLoss = $v['kind'] === 'sale_loss';
+        $v = $request->validate([
+            'kind' => 'required|in:sale_loss,rejected',
+            'reason' => 'required|string|max:255',
+            'ids' => 'required|array|min:1',
+            'ids.*' => 'integer|exists:Orders,Id',
+        ]);
 
-    DB::transaction(function () use ($orders, $v, $caller, $isLoss) {
-        foreach ($orders as $o) {
-            // release FIFO stock + remove ERP staging (same as AllocationController@cancel)
-            $line = \App\Models\SaleOrderLine::where('CrmOrderId', $o->Id)->first();
-            if ($line) {
-                foreach (\App\Models\AllocationBatchConsumption::where('SaleOrderLineId', $line->Id)->get() as $c) {
-                    \App\Models\StockBatch::where('Id', $c->BatchId)->increment('RemainingQty', $c->ConsumedQty);
+        $orders = Order::whereIn('Id', $v['ids'])->get();
+
+        // ── SALE LOSS: only the NOT-yet-allocated balance goes to Sale Loss ──
+        if ($v['kind'] === 'sale_loss') {
+            $svc = app(\App\Services\SaleLossService::class);
+
+            foreach ($orders as $o) {
+                if (in_array($o->Status, ['dispatched', 'delivered'], true)) {
+                    return response()->json(['message' => "{$o->Code} is already {$o->Status}."], 422);
                 }
-                \App\Models\AllocationBatchConsumption::where('SaleOrderLineId', $line->Id)->delete();
-                app(SaleOrderService::class)->removeForOrder((int) $o->Id);
+                if ($svc->plan($o)['remainder'] <= 0) {
+                    return response()->json(['message' => "{$o->Code} is fully allocated - there is no balance left to move to Sale Loss."], 422);
+                }
             }
 
-            $d = $o->OrderDetails ?? [];
-            if ($isLoss) {
-                $d['SaleLossReason'] = $v['reason'];
-                $d['SaleLossAt'] = now()->toIso8601String();
-                $d['SaleLossBy'] = $caller->name;
-            } else {
-                $d['RejectReason'] = $v['reason'];
-                $d['RejectedAt'] = now()->toIso8601String();
-                $d['RejectedBy'] = $caller->name;
+            $parts = [];
+            foreach ($orders as $o) {
+                $moved = $svc->moveRemainder($o, $v['reason'], $caller->name);
+                $parts[] = "{$o->Code}: {$moved} moved to Sale Loss";
             }
 
-            $o->update([
-                'Status' => $v['kind'],
-                'OrderDetails' => $d,
-                'RejectionReason' => $isLoss ? $o->RejectionReason : $v['reason'],
-            ]);
+            return response()->json(['message' => implode('; ', $parts)]);
         }
-    });
 
-    Cache::forget('available_stock_summary');   // add: use Illuminate\Support\Facades\Cache;
-
-    if (!$isLoss) {
         foreach ($orders as $o) {
-            $this->notifyCustomer($o, 'order_declined', 'Your order was declined',
-                "Order {$o->Code} was declined. Reason: {$v['reason']}");
+            if (in_array($o->Status, ['dispatched', 'delivered'], true)) {
+                return response()->json(['message' => "{$o->Code} is already {$o->Status}."], 422);
+            }
+            $line = \App\Models\SaleOrderLine::where('CrmOrderId', $o->Id)->first();
+            if ($line && $line->CrmErpStatus === 'erp_so_created') {
+                return response()->json(['message' => "{$o->Code} is already transferred to ERP."], 422);
+            }
         }
-    }
 
-    return response()->json(['message' => count($orders) . ' order line(s) updated.']);
-}
+        $isLoss = $v['kind'] === 'sale_loss';
+
+        DB::transaction(function () use ($orders, $v, $caller, $isLoss) {
+            foreach ($orders as $o) {
+                // release FIFO stock + remove ERP staging (same as AllocationController@cancel)
+                $line = \App\Models\SaleOrderLine::where('CrmOrderId', $o->Id)->first();
+                if ($line) {
+                    foreach (\App\Models\AllocationBatchConsumption::where('SaleOrderLineId', $line->Id)->get() as $c) {
+                        \App\Models\StockBatch::where('Id', $c->BatchId)->increment('RemainingQty', $c->ConsumedQty);
+                    }
+                    \App\Models\AllocationBatchConsumption::where('SaleOrderLineId', $line->Id)->delete();
+                    app(SaleOrderService::class)->removeForOrder((int) $o->Id);
+                }
+
+                $d = $o->OrderDetails ?? [];
+                if ($isLoss) {
+                    $d['SaleLossReason'] = $v['reason'];
+                    $d['SaleLossAt'] = now()->toIso8601String();
+                    $d['SaleLossBy'] = $caller->name;
+                } else {
+                    $d['RejectReason'] = $v['reason'];
+                    $d['RejectedAt'] = now()->toIso8601String();
+                    $d['RejectedBy'] = $caller->name;
+                }
+
+                $o->update([
+                    'Status' => $v['kind'],
+                    'OrderDetails' => $d,
+                    'RejectionReason' => $isLoss ? $o->RejectionReason : $v['reason'],
+                ]);
+            }
+        });
+
+        Cache::forget('available_stock_summary');   // add: use Illuminate\Support\Facades\Cache;
+
+        if (!$isLoss) {
+            foreach ($orders as $o) {
+                $this->notifyCustomer(
+                    $o,
+                    'order_declined',
+                    'Your order was declined',
+                    "Order {$o->Code} was declined. Reason: {$v['reason']}"
+                );
+            }
+        }
+
+        return response()->json(['message' => count($orders) . ' order line(s) updated.']);
+    }
     private function callerAreas($caller, string $field): array
     {
         $employee = Employee::where('UserId', $caller->id)->first();

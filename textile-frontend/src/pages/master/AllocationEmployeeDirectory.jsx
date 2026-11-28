@@ -25,21 +25,21 @@ const Badge = ({ text }) => {
 
 /**
  * Read-only Employee view.
- * Used by: super_admin (fully view-only) and admin (view-only for employees;
+ * Used by: admin (fully view-only) and admin (view-only for employees;
  * admin manages END USERS they personally added via a separate flow, but
- * approval/area-assignment authority always belongs to system_admin).
+ * approval/area-assignment authority always belongs to approver).
  *
- * Only system_admin gets the editable/assignable version — see
+ * Only approver gets the editable/assignable version — see
  * SystemAdminEmployees.jsx — per the rule:
- *   super_admin = readable/viewable
- *   system_admin = editable/assignable
+ *   admin = readable/viewable
+ *   approver = editable/assignable
  */
 export default function AllocationEmployeeDirectory({ embedded = false }) {
   const Wrapper = embedded ? Fragment : Layout;
   const wrapperProps = embedded ? {} : { pageTitle: "Employee Directory" };
   const { isDark } = useTheme();
   const themeG = getG(isDark);
-  const role = localStorage.getItem("role") || "super_admin";
+  const role = localStorage.getItem("role") || "admin";
 
   const [filter, setFilter] = useState("all");
   const [employees, setEmployees] = useState([]);
@@ -125,7 +125,7 @@ export default function AllocationEmployeeDirectory({ embedded = false }) {
       </div>
 
       <p style={{ marginTop: 14, fontSize: 13, color: themeG.textSub }}>
-        Showing {employees.length} employee{employees.length !== 1 ? "s" : ""} ({filter}) · View only — approvals and area assignment are handled by System Admin.
+        Showing {employees.length} employee{employees.length !== 1 ? "s" : ""} ({filter}) · View only — approvals and area assignment are handled by Approver.
       </p>
 
       {/* View-only detail panel — no edit / status actions */}

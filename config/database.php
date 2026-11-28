@@ -114,6 +114,25 @@ return [
             'trust_server_certificate' => env('DB_TRUST_SERVER_CERTIFICATE', 'true'),
         ],
 
+        
+        // 'oracle' => [
+        //     'driver'         => 'oracle',
+        //     'tns'            => env('DB_ORACLE_TNS', env('DB_TNS', '')),
+        //     'host'           => env('DB_ORACLE_HOST', env('DB_HOST', '192.168.20.51')),
+        //     'port'           => env('DB_ORACLE_PORT', env('DB_PORT', '1521')),
+        //     'database'       => env('DB_ORACLE_DATABASE', env('DB_DATABASE', 'nowerp')),
+        //     'service_name'   => env('DB_ORACLE_SERVICE_NAME', env('DB_SERVICE_NAME', 'nowerp')),
+        //     'username'       => env('DB_ORACLE_USERNAME', env('DB_USERNAME', 'nowerp')),
+        //     'password'       => env('DB_ORACLE_PASSWORD', env('DB_PASSWORD', 'nowerp')),
+        //     'charset'        => env('DB_ORACLE_CHARSET', env('DB_CHARSET', 'AL32UTF8')),
+        //     'prefix'         => env('DB_ORACLE_PREFIX', env('DB_PREFIX', '')),
+        //     'prefix_schema'  => env('DB_ORACLE_SCHEMA_PREFIX', ''),
+        //     'edition'        => env('DB_ORACLE_EDITION', 'ora$base'),
+        //     'server_version' => env('DB_ORACLE_SERVER_VERSION', '19c'),
+        // ],
+
+
+        //test
         'oracle' => [
             'driver'         => 'oracle',
             'tns'            => env('DB_ORACLE_TNS', env('DB_TNS', '')),

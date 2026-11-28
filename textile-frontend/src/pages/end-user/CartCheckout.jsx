@@ -13,17 +13,27 @@
 // cart (clearCart), and hands off to My Drafts. "Submit Enquiry" posts the
 // orders, clears the cart, and deletes the draft (if resumed from one).
 //
+// CHANGE IN THIS VERSION (2): after the customer is chosen, the END USER picks
+// Tax, CD Flag, Price and Delivery Point here (all required; Delivery Point shows
+// "-" when the customer has no address in Oracle). They are saved on the order and
+// are VIEW-ONLY for Checker on Marketing Review.
+// Delivery Point options come from GET /order-options/{customer}
+// (ORDERPARTNER -> BUSINESSPARTNER.ABSUNIQUEID -> ADDRESS.ADDRESSLINE2).
+//
 // CHANGE IN THIS VERSION: Requested Date can't be in the past. The date
 // picker has min = today (local time), submit re-checks it, and an old
 // draft with a past date no longer restores that date.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import EndUserLayout from "../../components/EndUserLayout";
 import { useTheme } from "../../ThemeContext";
 import { getG } from "../../theme";
 import API from "../../services/api";
-import { getCart, updateCartQty, removeFromCart, clearCart, subscribeToCart } from "../../utils/endUserCart";
+import { getCart, updateCartQty, updateCartSplit, lineTotalMtr, removeFromCart, clearCart, replaceCart, subscribeToCart } from "../../utils/endUserCart";
 import { saveDraft, updateDraft, deleteDraft, getDraft } from "../../utils/endUserDrafts";
+import { taxRemark, paymentRemark, optionTypeOf } from "../../utils/orderOptions";
+import { getOrderOptions, clearOrderOptions, subscribeToOrderOptions } from "../../utils/endUserOrderOptions";
+//  import { TAX_TEMPLATES, taxRemark, DEFAULT_PRICE_OPTIONS } from "../../utils/orderOptions";
 import { BRAND } from "../../brand";
 
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
@@ -78,6 +88,7 @@ export default function CartCheckout() {
   const [params] = useSearchParams();
   const customerId = params.get("customerId") || "";
   const draftId = params.get("draftId") || "";
+  const areaCode = params.get("areaCode") || "";
   const user = JSON.parse(localStorage.getItem("user") || "{}");
 
   const [customer, setCustomer] = useState(null);
@@ -85,23 +96,31 @@ export default function CartCheckout() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [cart, setCart] = useState([]);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const [requestedDate, setRequestedDate] = useState("");
   const [refNo, setRefNo] = useState("");
   const [remarks, setRemarks] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [savingDraft, setSavingDraft] = useState(false);
+
+  // Chosen on Product Selection — shown here read-only.
+  const [orderOptions, setOrderOptionsState] = useState(() => getOrderOptions(customerId));
+  useEffect(() => {
+    setOrderOptionsState(getOrderOptions(customerId));
+    return subscribeToOrderOptions(() => setOrderOptionsState(getOrderOptions(customerId)));
+  }, [customerId]);
+  const optsOf = (line) => orderOptions.types[optionTypeOf(line.product?.SubType)] || {};
 
   // Which cart line key is currently in "edit qty" mode (null = none)
   const [editingKey, setEditingKey] = useState(null);
 
   useEffect(() => {
     const role = localStorage.getItem("role");
-    if (role !== "end_user") { navigate("/login"); return; }
+    if (role !== "maker") { navigate("/login"); return; }
     if (!customerId) { navigate("/end-user/product-selection"); return; }
     (async () => {
       try {
-        const custRes = await API.get("/customers", { params: { source: "oracle" } });
+        const custRes = await API.get("/customers", { params: { source: "oracle", numberid: customerId } });
         const found = custRes.data.find((c) => String(c.numberid) === String(customerId)) || null;
         setCustomer(found);
       } catch {
@@ -119,6 +138,39 @@ export default function CartCheckout() {
     return unsub;
   }, [customerId]);
 
+  // Fill in case metres for Dhoti / Shirting / Suiting lines that have none (once per line; retries if the request fails).
+  const triedMtrRef = useRef(new Set());
+  useEffect(() => {
+    if (!cart.length || !customerId) return;
+    const need = cart.filter((l) => (l.qty50 != null || l.qty100 != null) && !(l.mtr50 > 0) && !(l.mtr100 > 0) && !triedMtrRef.current.has(l.key));
+    if (!need.length) return;
+    need.forEach((l) => triedMtrRef.current.add(l.key));
+    API.post("/packing-meters", {
+      items: need.map((l) => ({
+        rowKey: l.key,
+        id: l.product?.Id,
+        sortNo: l.product?.SortNo || l.product?.Code || "",
+        shadeNo: l.product?.ShadeNo || "",
+        name: l.product?.Name || "",
+      })),
+    })
+      .then((res) => {
+        const fresh = getCart(customerId);
+        let changed = false;
+        const updated = fresh.map((l) => {
+          const pk = res.data?.[l.key];
+          if (!pk || !(pk.mtr50 > 0 || pk.mtr100 > 0)) return l;
+          changed = true;
+          const n = { ...l, mtr50: pk.mtr50 || 0, mtr100: pk.mtr100 || 0, packingCode: pk.code || l.packingCode || "" };
+          n.totalMtr = lineTotalMtr(n);
+          return n;
+        });
+        if (changed) replaceCart(customerId, updated);
+      })
+      .catch(() => { need.forEach((l) => triedMtrRef.current.delete(l.key)); });
+    // eslint-disable-next-line
+  }, [customerId, cart]);
+
   useEffect(() => {
     if (!draftId) return;
     const d = getDraft(draftId);
@@ -130,6 +182,7 @@ export default function CartCheckout() {
   }, [draftId]);
 
   const totalQty = cart.reduce((sum, l) => sum + l.qty, 0);
+  const totalMtr = Math.round(cart.reduce((sum, l) => sum + (Number(l.totalMtr) || lineTotalMtr(l)), 0) * 100) / 100;
 
   const setQty = (line, qty) => {
     const clamped = Math.max(0, Math.min(qty, line.product.Quantity ?? qty));
@@ -161,16 +214,18 @@ export default function CartCheckout() {
           requestedDate,
           refNo,
           remarks,
+          orderOptions,
         });
       } else {
         saveDraft({
           customerId,
           customerName: customer?.shortname,
-          customerCode: customer?.numberid,
+          customerCode: customer?.customerCode || "",
           items: cart,
           requestedDate,
           refNo,
           remarks,
+          orderOptions,
         });
       }
       clearCart(customerId);
@@ -182,18 +237,31 @@ export default function CartCheckout() {
     }
   };
 
-  // Lines are posted in ONE request when every line comes from the Oracle
-  // catalog (POST /orders/cart); otherwise one at a time so two requests
-  // can't race for the same next order code (UQ_Orders_Code).
+  const itemOptions = (l) => {
+    const o = optsOf(l);
+    return {
+      taxTemplate: o.taxTemplate,
+      paymentMethod: o.paymentMethod,
+      cdFlag: o.cdFlag === "Yes" ? 1 : 0,
+      priceListCode: o.priceListCode || "DOMESTIC",
+    };
+  };
+
   const submitEnquiry = async () => {
     if (cart.length === 0) { setError("Your cart is empty."); return; }
+    if (cart.some((l) => !(l.qty > 0))) { setError("A product has zero quantity — enter a quantity or Remove it."); return; }
     if (!requestedDate) { setError("Please pick a Requested Date."); return; }
     if (requestedDate < todayLocalISO()) { setError("Requested Date can't be in the past."); return; }
+    const noTax = [...new Set(cart.filter((l) => !optsOf(l).taxTemplate).map((l) => optionTypeOf(l.product?.SubType)))];
+    if (noTax.length > 0) { setError(`Please select the Tax for ${noTax.join(", ")} on the Product Selection page.`); return; }
+    const noPay = [...new Set(cart.filter((l) => !optsOf(l).paymentMethod).map((l) => optionTypeOf(l.product?.SubType)))];
+    if (noPay.length > 0) { setError(`Please select the Payment for ${noPay.join(", ")} on the Product Selection page.`); return; }
     setSubmitting(true);
     setError("");
     try {
       const notes = buildNotes();
-      // One ref for the whole cart → all its products become lines of ONE ERP sale-order header.
+      const deliveryPoint = orderOptions.deliveryPoint || undefined;
+      // One ref for the whole cart → its products become lines of the ERP sale-order header(s).
       const cartRef = `CART-${Date.now()}-${customerId}`;
       if (cart.every((l) => l.product.RowKey)) {
         await API.post("/orders/cart", {
@@ -201,6 +269,8 @@ export default function CartCheckout() {
           deliveryDate: requestedDate,
           notes,
           cartRef,
+          areaCode,
+          deliveryPoint,
           items: cart.map((l) => ({
             oracleProduct: {
               id: l.product.Id,
@@ -213,28 +283,39 @@ export default function CartCheckout() {
             piecesOfLength: l.piecesOfLength || undefined,
             uom: l.uom || undefined,
             remarks: l.remarks || undefined,
+            ...itemOptions(l),
+            mtrPerQty: l.mtrPerQty ?? undefined,
+            qty50: l.qty50 ?? undefined,
+            packingCode: l.packingCode || undefined,
+            qty100: l.qty100 ?? undefined,
+            mtr50: l.mtr50 ?? undefined,
+            mtr100: l.mtr100 ?? undefined,
           })),
         }, { timeout: 180000 });
       } else {
         for (const l of cart) {
+          const io = itemOptions(l);
           await API.post("/orders", {
             oracleCustomerId: String(customerId),
             ...(l.product.RowKey
               ? {
-                  oracleProduct: {
-                    id: l.product.Id,
-                    rowKey: l.product.RowKey,
-                    sortNo: l.product.SortNo,
-                    shadeNo: l.product.ShadeNo,
-                    name: l.product.Name,
-                  },
-                }
-              : { productId: l.product.Id }), // old cart lines only
+                oracleProduct: {
+                  id: l.product.Id,
+                  rowKey: l.product.RowKey,
+                  sortNo: l.product.SortNo,
+                  shadeNo: l.product.ShadeNo,
+                  name: l.product.Name,
+                },
+              }
+              : { productId: l.product.Id }),
             qty: l.qty,
             discount: 0,
             deliveryDate: requestedDate,
             notes,
-            cartRef,
+            cartRef: `${cartRef}-${io.priceListCode}`,
+            areaCode,
+            ...io,
+            deliveryPoint,
             piecesOfLength: l.piecesOfLength || undefined,
             uom: l.uom || undefined,
             remarks: l.remarks || undefined,
@@ -242,6 +323,7 @@ export default function CartCheckout() {
         }
       }
       clearCart(customerId);
+      clearOrderOptions(customerId);
       if (draftId) deleteDraft(draftId);
       navigate("/master/orders", {
         state: { notice: `${cart.length} item(s) submitted as an enquiry for ${customer?.Name || "the customer"}.` },
@@ -262,7 +344,7 @@ export default function CartCheckout() {
 
     tableCard: { background: themeG.card, border: `1px solid ${themeG.border}`, borderRadius: 14, overflow: "hidden", boxShadow: "0 4px 16px rgba(15,33,56,0.06)", marginBottom: 20 },
     tableScroll: { overflowX: "auto" },
-    table: { width: "100%", minWidth: 960, borderCollapse: "collapse" },
+    table: { width: "100%", minWidth: 1800, borderCollapse: "collapse" },
     th: { textAlign: "center", padding: "12px 16px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#FFFFFF", background: "#1F3A63", borderBottom: `1px solid ${themeG.border}`, whiteSpace: "nowrap" },
     td: { padding: "12px 16px", fontSize: 13.5, color: themeG.textMain, borderBottom: `1px solid ${themeG.border}`, whiteSpace: "nowrap", fontFamily: FONT, textAlign: "center" }, tdWrap: { padding: "12px 16px", fontSize: 13, color: themeG.textSub, borderBottom: `1px solid ${themeG.border}`, whiteSpace: "normal", maxWidth: 220, fontFamily: FONT, textAlign: "center", },
     swatch: (c) => ({ width: 20, height: 20, borderRadius: "50%", background: c, border: "1.5px solid rgba(0,0,0,0.14)", display: "inline-block", verticalAlign: "middle" }),
@@ -286,6 +368,8 @@ export default function CartCheckout() {
     detailsTitle: { fontSize: 14, fontWeight: 700, color: themeG.textMain, margin: "0 0 16px" },
     detailsGrid: { display: "grid", gridTemplateColumns: "1fr 1fr 2fr", gap: 16 },
     label: { fontSize: 11, fontWeight: 700, color: themeG.textLabel, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6, display: "block" },
+    select: { width: "100%", boxSizing: "border-box", padding: "9px 13px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 13.5, fontFamily: FONT, color: themeG.textMain, background: themeG.bg, outline: "none", cursor: "pointer" },
+    termsGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 16 },
     input: { width: "100%", boxSizing: "border-box", padding: "9px 13px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 13.5, fontFamily: FONT, color: themeG.textMain, background: themeG.bg, outline: "none" },
     textarea: { width: "100%", boxSizing: "border-box", padding: "9px 13px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 13.5, fontFamily: FONT, color: themeG.textMain, background: themeG.bg, outline: "none", resize: "vertical", minHeight: 40 },
     charCount: { fontSize: 10.5, color: themeG.textSub, textAlign: "right", marginTop: 3 },
@@ -324,7 +408,7 @@ export default function CartCheckout() {
         <p style={S.infoTitle}>👤 Customer Information</p>
         <div style={S.infoGrid}>
           <div><p style={S.infoLabel}>Customer Name</p><p style={S.infoValue}>{customer?.shortname || "—"}</p></div>
-          <div><p style={S.infoLabel}>Customer Code</p><p style={S.infoValue}>{customer?.numberid || "—"}</p></div>
+          <div><p style={S.infoLabel}>Customer Code</p><p style={S.infoValue}>{customer?.customerCode || "—"}</p></div>
           <div> <p style={S.infoLabel}>Area / Region</p> <p style={S.infoValue}> {customer?.town ? `${customer.town} — ${customer.district || ""}` : "—"} </p> </div>
           <div><p style={S.infoLabel}>Sales Officer Name</p><p style={S.infoValue}>{user.name || "—"}</p></div>
           <div><p style={S.infoLabel}>Date</p><p style={S.infoValue}>{formatDate(new Date())}</p></div>
@@ -343,13 +427,19 @@ export default function CartCheckout() {
                 <thead>
                   <tr>
                     <th style={S.th}>S.No</th>
-                    <th style={S.th}>Sort No</th>
+                    <th style={S.th}>Short No</th>
                     <th style={S.th}>{
                       cart.length > 0 && cart.every((l) => DHOTI_SUBTYPES.has(l.product.SubType)) ? "Border No" : "Shade"
                     }</th>
                     <th style={S.th}>Product Name</th>
+                    <th style={S.th}>Tax</th>
+                    <th style={S.th}>Payment</th>
+                    <th style={S.th}>CD Flag</th>
+                    <th style={S.th}>Price</th>
+                    <th style={S.th}>Delivery Point</th>
                     <th style={S.th}>UOM</th>
                     <th style={S.th}>Quantity</th>
+                    <th style={S.th}>Mtr</th>
                     <th style={S.th}>Remarks</th>
                     <th style={S.th}>Actions</th>
                   </tr>
@@ -359,15 +449,52 @@ export default function CartCheckout() {
                     const p = l.product;
                     const swatch = p.Color || DUMMY_SWATCHES[i % DUMMY_SWATCHES.length];
                     const isEditing = editingKey === l.key;
+                    const o = optsOf(l);
                     return (
                       <tr key={l.key}>
                         <td style={S.td}>{i + 1}</td>
                         <td style={S.td}>{p.SortNo || p.Code || "—"}</td>
                         <td style={S.td}><span style={S.shadeNo}>{dummyShadeNo(p, i)}</span></td>
                         <td style={S.tdWrap}>{p.Name || dummyDescription(p, i)}</td>
+                        <td style={S.td} title={taxRemark(o.taxTemplate)}>{o.taxTemplate || "—"}</td>
+                        <td style={S.td} title={paymentRemark(o.paymentMethod)}>{o.paymentMethod || "—"}</td>
+                        <td style={S.td}>{o.cdFlag || "No"}</td>
+                        <td style={S.td}>{o.priceListCode || "DOMESTIC"}</td>
+                        <td style={S.tdWrap}>{orderOptions.deliveryPoint || "-"}</td>
                         <td style={S.td}>{uomLabel(l.uom || "Box")}</td>
                         <td style={S.td}>
-                          {isEditing ? (
+                          {l.qty50 != null || l.qty100 != null ? (
+                            isEditing ? (
+                              <div style={{ display: "flex", gap: 10, justifyContent: "center" }}>
+                                {[["qty50", "50 Pcs"], ["qty100", "100 Pcs"]].map(([f, label]) => (
+                                  <div key={f} style={{ textAlign: "center" }}>
+                                    <div style={{ fontSize: 10, fontWeight: 700, color: themeG.textSub }}>{label}</div>
+                                    <input
+                                      style={S.qtyInput}
+                                      type="number"
+                                      min={0}
+                                      value={l[f] || 0}
+                                      onChange={(e) => {
+                                        const v = parseInt(e.target.value, 10) || 0;
+                                        updateCartSplit(customerId, l.key, { qty50: f === "qty50" ? v : l.qty50, qty100: f === "qty100" ? v : l.qty100 });
+                                      }}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div style={{ display: "flex", alignItems: "stretch", justifyContent: "center", minWidth: 170 }}>
+                                <div style={{ flex: 1, padding: "0 14px", borderRight: `1px solid ${themeG.border}` }}>
+                                  <div style={{ fontSize: 10, fontWeight: 700, color: themeG.textSub }}>50 Pcs</div>
+                                  <div style={S.qtyReadOnly}>{l.qty50 || 0}</div>
+                                </div>
+                                <div style={{ flex: 1, padding: "0 14px" }}>
+                                  <div style={{ fontSize: 10, fontWeight: 700, color: themeG.textSub }}>100 Pcs</div>
+                                  <div style={S.qtyReadOnly}>{l.qty100 || 0}</div>
+                                </div>
+                              </div>
+                            )
+                          ) : isEditing ? (
                             <div style={S.qtyBox}>
                               <button style={S.qtyBtn} onClick={() => setQty(l, l.qty - 1)}>−</button>
                               <input
@@ -389,6 +516,16 @@ export default function CartCheckout() {
                           ) : (
                             <span style={S.qtyReadOnly}>{l.qty}</span>
                           )}
+                        </td>
+                        <td
+                          style={S.td}
+                          title={l.qty50 != null || l.qty100 != null
+                            ? `50 Pcs: ${l.qty50 || 0} × ${l.mtr50 || 0}  +  100 Pcs: ${l.qty100 || 0} × ${l.mtr100 || 0}`
+                            : `${l.qty} × ${l.mtrPerQty ?? 0} Mtr`}
+                        >
+                          {(l.qty50 != null || l.qty100 != null) && !(l.mtr50 > 0) && !(l.mtr100 > 0)
+                            ? "—"
+                            : Number(l.totalMtr ?? lineTotalMtr(l)).toLocaleString()}
                         </td>
                         <td style={S.td}>{l.remarks || "—"}</td>
                         <td style={S.td}>
@@ -419,10 +556,14 @@ export default function CartCheckout() {
                 </tbody>
               </table>
             </div>
-            <div style={S.totalBlock}>
+            <div style={{ ...S.totalBlock, gap: 36 }}>
               <div>
                 <p style={S.totalLabel}>Total Quantity</p>
                 <p style={S.totalValue}>{totalQty.toLocaleString()}</p>
+              </div>
+              <div>
+                <p style={S.totalLabel}>Total Mtr</p>
+                <p style={S.totalValue}>{totalMtr.toLocaleString()}</p>
               </div>
             </div>
           </>
@@ -456,14 +597,14 @@ export default function CartCheckout() {
       </div>
 
       <div style={S.bottomRow}>
-        <button style={S.backBtn} onClick={() => navigate(`/end-user/product-selection?customerId=${customerId}`)}>
+        <button style={S.backBtn} onClick={() => navigate(`/end-user/product-selection?${areaCode ? `areaCode=${areaCode}&` : ""}customerId=${customerId}`)}>
           ← Back to Catalog
         </button>
         <div style={S.actionsRight}>
           <button style={S.draftBtn} disabled={savingDraft || cart.length === 0} onClick={handleSaveDraft}>
             {savingDraft ? "Saving…" : "💾 Save as Draft"}
           </button>
-          <button style={S.finalSubmitBtn} disabled={submitting || cart.length === 0} onClick={submitEnquiry} data-confirm="Submit this enquiry? It will be sent to the Admin for allocation." data-confirm-title="Submit Enquiry">
+          <button style={S.finalSubmitBtn} disabled={submitting || cart.length === 0} onClick={submitEnquiry} data-confirm="Submit this enquiry? It will be sent to the Checker for allocation." data-confirm-title="Submit Enquiry">
             {submitting ? "Submitting…" : "📨 Submit Enquiry"}
           </button>
         </div>

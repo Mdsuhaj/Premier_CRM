@@ -13,9 +13,10 @@ use App\Services\OracleStock;
 
 class ProductController extends Controller
 {
-    // Blouse Product Selection (Customer + End User) is restricted to
+    // Blouse Product Selection (Customer + Maker) is restricted to
     // exactly these Sort Numbers — every other garment type is unaffected.
     private const BLOUSE_SORT_WHITELIST = ['1520', '1978', '1980', '1535'];
+    public const ALLOWED_ITEM_TYPES = ['PDF', 'PFF', 'PYD', 'YDF'];
     /** GET /api/products */
     // public function index(Request $request)
     // {
@@ -106,7 +107,9 @@ class ProductController extends Controller
                 ->join('FULLITEMKEYDECODER as f', function ($join) {
                     $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
                         ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
-                });
+                })
+                ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)   // NEW
+                ->whereNull('p.FINALDATE');   // hide products whose production has stopped
 
             // Only load the tab that is actually open.
             if ($type !== '') {
@@ -116,7 +119,7 @@ class ProductController extends Controller
                 }
                 $base->where('p.FIRSTUSERGRPCODE', $code);
                 // Blouse is restricted to a fixed set of Sort Numbers on
-                // Product Selection (both Customer and End User) — Dhoti /
+                // Product Selection (both Customer and Maker) — Dhoti /
                 // Uniform Shirting / Uniform Suiting are untouched. TRIM()
                 // guards against Oracle CHAR columns coming back
                 // space-padded, same issue as ORDERCATEGORYCODE elsewhere.
@@ -148,17 +151,24 @@ class ProductController extends Controller
                 }
             }
 
+            // Product Name dropdown ("A|B" = either name; the words of one name may be in any order).
+            $nameTerms = trim((string) $request->query('name_terms', ''));
+            $this->applyNameTerms($base, $nameTerms);
+
             $base->select(
                 'p.ABSUNIQUEID as id',
                 'p.FIRSTUSERGRPCODE as type_code',
                 'f.SUBCODE01 as sort_no',
                 'f.SUBCODE08 as shade_no',
-                'f.SHORTDESCRIPTION as name'
+                'f.SHORTDESCRIPTION as name',
+                // Sort helpers: numeric shades (1, 2 ... 650) first, then the other shades.
+                DB::raw($this->shadeRankSql('f.SUBCODE08') . ' AS shade_rank'),
+                DB::raw($this->shadeNumSql('f.SUBCODE08') . ' AS shade_num')
             )->distinct();
 
             // Total count, cached 5 min per filter combo so paging clicks stay fast.
             $total = Cache::remember(
-                'oracle_products_total_' . md5(json_encode([$type, $search, $sortShade])),
+                'oracle_products_total_' . md5(json_encode([$type, $search, $sortShade, 'itype4', 'fd1', $nameTerms])),
                 300,
                 fn() => DB::connection('oracle')
                     ->table(DB::raw('(' . $base->toSql() . ') cnt'))
@@ -168,6 +178,8 @@ class ProductController extends Controller
 
             $rows = (clone $base)
                 ->orderBy('f.SUBCODE01')
+                ->orderByRaw('shade_rank')
+                ->orderByRaw('shade_num')
                 ->orderBy('f.SUBCODE08')
                 ->orderBy('p.ABSUNIQUEID')
                 ->offset(($page - 1) * $perPage)
@@ -216,6 +228,105 @@ class ProductController extends Controller
         return response()->json($query->orderByDesc('Id')->get());
     }
 
+    /** Product Name dropdown filter. "A|B" = either name; the words of one name may be in any order. */
+    private function applyNameTerms($query, string $nameTerms): void
+    {
+        $alts = array_values(array_filter(array_map('trim', explode('|', $nameTerms)), fn($a) => $a !== ''));
+        if (empty($alts)) {
+            return;
+        }
+        $query->where(function ($q) use ($alts) {
+            foreach ($alts as $alt) {
+                $q->orWhere(function ($qq) use ($alt) {
+                    foreach (preg_split('/\s+/', $alt, -1, PREG_SPLIT_NO_EMPTY) as $tok) {
+                        $qq->whereRaw('UPPER(f.SHORTDESCRIPTION) LIKE ?', ['%' . strtoupper($tok) . '%']);
+                    }
+                });
+            }
+        });
+    }
+
+    /** 0 = plain number (1, 2 ... 650 or "SHADE 5"), 1 = starts with a number (01PEBL), 2 = the rest. */
+    private function shadeRankSql(string $col): string
+    {
+        return "CASE WHEN REGEXP_LIKE(TRIM($col), '^(SHADE[ ]*)*[0-9]+\$', 'i') THEN 0 WHEN REGEXP_LIKE(TRIM($col), '^[0-9]') THEN 1 ELSE 2 END";
+    }
+
+    private function shadeNumSql(string $col): string
+    {
+        return "CASE WHEN REGEXP_LIKE(TRIM($col), '^[0-9]') OR REGEXP_LIKE(TRIM($col), '^(SHADE[ ]*)*[0-9]+\$', 'i') THEN TO_NUMBER(SUBSTR(REGEXP_SUBSTR(TRIM($col), '[0-9]+'), 1, 15)) END";
+    }
+
+    /** Same order as shadeRankSql/shadeNumSql, for the PHP side. */
+    private function shadeSortKey(string $s): array
+    {
+        $u = strtoupper(trim($s));
+        if (preg_match('/^(?:SHADE\s*)*(\d+)$/', $u, $m)) {
+            return [0, (int) $m[1], $u];
+        }
+        if (preg_match('/^(\d+)/', $u, $m)) {
+            return [1, (int) $m[1], $u];
+        }
+        return [2, 0, $u];
+    }
+
+    /** GET /api/product-filter-options — Short No + Shade lists for the Product Selection search box. */
+    public function filterOptions(Request $request)
+    {
+        $typeMap = ['BLW' => 'Blouse', 'DHT' => 'Dhoti', 'SHT' => 'Uniform Shirting', 'SUT' => 'Uniform Suiting'];
+        $code = array_search(trim((string) $request->query('type', '')), $typeMap, true);
+        if ($code === false) {
+            return response()->json(['shades' => [], 'sort_nos' => []]);
+        }
+
+        $base = DB::connection('oracle')
+            ->table('PRODUCT as p')
+            ->join('FULLITEMKEYDECODER as f', function ($join) {
+                $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
+                    ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
+            })
+            ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)
+            ->whereNull('p.FINALDATE')
+            ->where('p.FIRSTUSERGRPCODE', $code);
+        if ($code === 'BLW') {
+            $base->whereRaw('TRIM(f.SUBCODE01) IN (?, ?, ?, ?)', self::BLOUSE_SORT_WHITELIST);
+        }
+        $this->applyNameTerms($base, trim((string) $request->query('name_terms', '')));
+        foreach (preg_split('/\s+/', trim((string) $request->query('search', '')), -1, PREG_SPLIT_NO_EMPTY) as $tok) {
+            $base->whereRaw('UPPER(f.SHORTDESCRIPTION) LIKE ?', ['%' . strtoupper($tok) . '%']);
+        }
+
+        $rows = $base
+            ->select(DB::raw('TRIM(f.SUBCODE01) AS sort_no'), DB::raw('TRIM(f.SUBCODE08) AS shade_no'))
+            ->distinct()
+            ->get();
+
+        $sortNos = [];
+        $shades = [];
+        foreach ($rows as $r) {
+            $r = array_change_key_case((array) $r, CASE_LOWER);
+            $sn = trim((string) ($r['sort_no'] ?? ''));
+            $sh = trim((string) ($r['shade_no'] ?? ''));
+            if ($sn !== '') {
+                $sortNos[$sn] = true;
+            }
+            if ($sh !== '') {
+                $shades[$sh] = true;
+            }
+        }
+        $sortNos = array_map('strval', array_keys($sortNos));
+        sort($sortNos, SORT_NATURAL);
+        $shades = array_map('strval', array_keys($shades));
+        usort($shades, function ($a, $b) {
+            [$ra, $na, $ta] = $this->shadeSortKey($a);
+            [$rb, $nb, $tb] = $this->shadeSortKey($b);
+            $c = [$ra, $na] <=> [$rb, $nb];
+            return $c !== 0 ? $c : strcmp($ta, $tb);
+        });
+
+        return response()->json(['shades' => $shades, 'sort_nos' => $sortNos]);
+    }
+
     /** GET /api/products/available-stock */
     public function availableStock(Request $request)
     {
@@ -256,6 +367,8 @@ class ProductController extends Controller
                 $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
                     ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
             })
+            ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)   // NEW
+            ->whereNull('p.FINALDATE')   // hide products whose production has stopped
             ->where('p.FIRSTUSERGRPCODE', $code);
 
         // Blouse: only the 4 sorts that are sold (same list as Product Selection).
@@ -284,7 +397,7 @@ class ProductController extends Controller
         )->distinct();
 
         $oracleTotal = Cache::remember(
-            'oracle_catalog_total_' . md5(json_encode([$code, $search, $sortShade, 'blw4'])),
+            'oracle_catalog_total_' . md5(json_encode([$code, $search, $sortShade, 'blw4', 'itype4'])),
             300,
             fn() => DB::connection('oracle')
                 ->table(DB::raw('(' . $oracleBase->toSql() . ') cnt'))
@@ -309,6 +422,7 @@ class ProductController extends Controller
 
             $sorts = $oracleRows->pluck('sort_no')->unique()->values()->all();
             $stockMap = app(OracleStock::class)->stockMapForSorts($sorts, [$code]);
+            $reservedMap = $this->reservedMtrBySortShade($sorts);
 
             foreach ($oracleRows as $r) {
                 $key = strtoupper(trim((string) $r->sort_no)) . '|' . strtoupper(trim((string) $r->shade_no));
@@ -316,7 +430,7 @@ class ProductController extends Controller
                     'sortNo' => $r->sort_no,
                     'shadeNo' => $r->shade_no,
                     'name' => $r->name,
-                    'availableQty' => (int) ($stockMap[$key] ?? 0),
+                    'availableQty' => max(0, (int) floor(($stockMap[$key] ?? 0) - ($reservedMap[$key] ?? 0))),
                     'source' => 'oracle',
                 ];
             }
@@ -329,6 +443,64 @@ class ProductController extends Controller
             'per_page' => $perPage,
             'last_page' => max(1, (int) ceil($total / $perPage)),
         ]);
+    }
+
+    /**
+     * Mtr that Checker has allocated (Allocated Cases x Allocated Mtr) on orders
+     * that are still open (pending / approved / processing) — the SAME rule the
+     * Marketing Review board uses. Oracle's BALANCE is physical stock: it does
+     * NOT drop when an order is transferred to ERP, so a transferred line stays
+     * reserved until its order is dispatched / delivered / closed.
+     */
+    private function openAllocatedMtrLines(?array $sorts = null)
+    {
+        $q = DB::table('sale_order_line as l')
+            ->join('Products as p', 'p.Id', '=', 'l.CrmProductId')
+            ->join('Orders as o', 'o.Id', '=', 'l.CrmOrderId')
+            ->whereIn('o.Status', ['pending', 'approved', 'processing'])
+            ->where('l.USERPRIMARYQUANTITY', '>', 0);
+
+        if ($sorts !== null) {
+            $sorts = array_values(array_unique(array_map(fn($s) => trim((string) $s), $sorts)));
+            if (!$sorts) {
+                return collect();
+            }
+            $q->whereIn(DB::raw('LTRIM(RTRIM(p.SortNo))'), $sorts);
+        }
+
+        return $q->get(['p.SortNo', 'p.ShadeNo', 'p.SubType', 'l.USERPRIMARYQUANTITY', 'l.CrmMeters', 'l.CrmTotalMtrQty'])
+            ->map(function ($l) {
+                $total = (float) $l->CrmTotalMtrQty;
+                if ($total <= 0) { // older row without the stored total
+                    $m = (float) preg_replace('/[^\d.]/', '', (string) $l->CrmMeters);
+                    $total = (float) $l->USERPRIMARYQUANTITY * ($m > 0 ? $m : 0);
+                }
+                $l->mtr = $total;
+                return $l;
+            })
+            ->filter(fn($l) => $l->mtr > 0)
+            ->values();
+    }
+
+    /** @return array<string,float> "SORT|SHADE" => reserved Mtr */
+    private function reservedMtrBySortShade(array $sorts): array
+    {
+        $out = [];
+        foreach ($this->openAllocatedMtrLines($sorts) as $l) {
+            $key = strtoupper(trim((string) $l->SortNo)) . '|' . strtoupper(trim((string) $l->ShadeNo));
+            $out[$key] = ($out[$key] ?? 0) + $l->mtr;
+        }
+        return $out;
+    }
+
+    /** @return array<string,float> SubType label => reserved Mtr */
+    private function reservedMtrBySubType(): array
+    {
+        $out = [];
+        foreach ($this->openAllocatedMtrLines() as $l) {
+            $out[$l->SubType] = ($out[$l->SubType] ?? 0) + $l->mtr;
+        }
+        return $out;
     }
 
     public function show($id)
@@ -512,13 +684,7 @@ class ProductController extends Controller
                 // same reservation math Marketing Review's own board uses
                 // per-product (poolAvailable), just aggregated by garment
                 // SubType for this top-level card.
-                $reservedBySubType = DB::table('sale_order_line')
-                    ->join('Products', 'Products.Id', '=', 'sale_order_line.CrmProductId')
-                    ->where('sale_order_line.USERPRIMARYQUANTITY', '>', 0)
-                    ->where('sale_order_line.CrmErpStatus', '!=', 'erp_so_created')
-                    ->select('Products.SubType', DB::raw('SUM(sale_order_line.USERPRIMARYQUANTITY) as Reserved'))
-                    ->groupBy('Products.SubType')
-                    ->pluck('Reserved', 'SubType');
+                $reservedBySubType = $this->reservedMtrBySubType();
 
                 $out = [];
                 foreach ($typeMap as $label => $code) {
@@ -543,5 +709,336 @@ class ProductController extends Controller
                 return $out;
             })
         );
+    }
+
+    /**
+     * POST /api/packing-meters   Body: { items: [{ rowKey, id, sortNo, shadeNo }] }
+     * Metres of ONE 50-pcs case and ONE 100-pcs case per product, from Oracle PACKINGSLIP:
+     *   PRODUCTCODE -> NUMBEROFPIECES (50 / 100) -> BASEPRIMARYQUANTITY (= metres).
+     * Returns { "<rowKey>": { mtr50, mtr100, code } }  (0 when nothing is found).
+     */
+    /**
+     * POST /api/packing-meters   Body: { items: [{ rowKey, id, sortNo, shadeNo }] }
+     * Returns { "<rowKey>": { mtr50, mtr100, avail50, avail100, code } }
+     */
+    public function packingMeters(\Illuminate\Http\Request $request)
+    {
+        $role = optional($request->user())->role;
+        abort_unless(in_array($role, ['maker', 'checker', 'approver', 'admin', 'customer'], true), 403, 'Not permitted.');
+
+        $v = $request->validate([
+            'items' => 'required|array|min:1|max:300',
+            'items.*.rowKey' => 'required|string|max:64',
+            'items.*.id' => 'required',
+            'items.*.sortNo' => 'required',
+            'items.*.shadeNo' => 'nullable',
+            'items.*.name' => 'nullable|string',
+        ]);
+
+        $upper = fn($r) => array_change_key_case((array) $r, CASE_UPPER);
+        $out = [];
+        $itemsByRowKey = [];
+        foreach ($v['items'] as $it) {
+            $rk = (string) $it['rowKey'];
+            $itemsByRowKey[$rk] = $it;
+            $out[$rk] = [
+                'mtr50' => 0,
+                'mtr100' => 0,
+                'avail50' => null,     // null = unknown (shown as "—"), not 0
+                'avail100' => null,
+                'code' => null,
+                'source' => 'none',    // 'packing' = from PACKINGSLIP, 'name' = estimated from the product name
+            ];
+        }
+
+        try {
+            $db = \Illuminate\Support\Facades\DB::connection('oracle');
+
+            $sorts = collect($v['items'])
+                ->pluck('sortNo')
+                ->map(fn($x) => trim((string) $x))
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            $decoder = $db->table('FULLITEMKEYDECODER as f')
+                ->whereIn(\Illuminate\Support\Facades\DB::raw('TRIM(f.SUBCODE01)'), $sorts)
+                ->whereIn(\Illuminate\Support\Facades\DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)
+                ->get()
+                ->map($upper);
+
+            $decoderBySort = [];
+            foreach ($decoder as $d) {
+                $s = trim((string) ($d['SUBCODE01'] ?? ''));
+                if ($s !== '') {
+                    $decoderBySort[$s][] = $d;
+                }
+            }
+
+            $candidatesByKey = [];
+            $allCandidates = [];
+
+            foreach ($v['items'] as $it) {
+                $rk = (string) $it['rowKey'];
+                $sort = trim((string) $it['sortNo']);
+                $shade = trim((string) ($it['shadeNo'] ?? ''));
+
+                $sortDecoders = $decoderBySort[$sort] ?? [];
+                $matchingDecoders = [];
+                if ($shade !== '') {
+                    foreach ($sortDecoders as $d) {
+                        if (trim((string) ($d['SUBCODE08'] ?? '')) === $shade) {
+                            $matchingDecoders[] = $d;
+                        }
+                    }
+                }
+                if (empty($matchingDecoders)) {
+                    $matchingDecoders = $sortDecoders;
+                }
+
+                $cands = [];
+                foreach ($matchingDecoders as $d) {
+                    $type = trim((string) ($d['ITEMTYPECODE'] ?? ''));
+                    $subs = [];
+                    for ($i = 1; $i <= 7; $i++) {
+                        $sc = trim((string) ($d[sprintf('SUBCODE%02d', $i)] ?? ''));
+                        if ($sc !== '') {
+                            $subs[] = $sc;
+                        }
+                    }
+                    if (!empty($subs)) {
+                        // Without itemtype prefix (e.g. 2094-100DX75P-136X86-127-PLAIN-POLYESTER)
+                        $cands[] = implode('-', array_slice($subs, 0, 6));
+                        $cands[] = implode('-', $subs);
+
+                        // With itemtype prefix (e.g. PDF-6675-80PX50D-85X90-127-PLAIN-POLYESTER)
+                        if ($type !== '') {
+                            $cands[] = implode('-', array_merge([$type], array_slice($subs, 0, 6)));
+                            $cands[] = implode('-', array_merge([$type], $subs));
+                        }
+                    }
+
+                    $oic = trim((string) ($d['ORDERITEMCODE'] ?? ''));
+                    if ($oic !== '') {
+                        $cands[] = $oic;
+                        $cands[] = preg_replace('/\s+/', '', $oic);
+                    }
+                }
+
+                if (!empty($sort)) {
+                    $cands[] = 'PDF-' . $sort;
+                    $cands[] = $sort;
+                }
+
+                $cands = array_values(array_unique(array_filter($cands)));
+                $candidatesByKey[$rk] = $cands;
+                foreach ($cands as $c) {
+                    $allCandidates[$c] = true;
+                }
+            }
+
+            $tally = [];
+            foreach (array_chunk(array_keys($allCandidates), 300) as $chunk) {
+                $rows = $db->table('PACKINGSLIP')
+                    ->whereIn(\Illuminate\Support\Facades\DB::raw('TRIM(PRODUCTCODE)'), $chunk)
+                    ->whereNull('CANCELLEDDATE')
+                    ->select('PRODUCTCODE', 'NUMBEROFPIECES', 'BASEPRIMARYQUANTITY')
+                    ->get();
+                foreach ($rows as $r) {
+                    $r = $upper($r);
+                    $code = trim((string) $r['PRODUCTCODE']);
+                    $pcs = (int) ($r['NUMBEROFPIECES'] ?? 0);
+                    $mtr = (float) ($r['BASEPRIMARYQUANTITY'] ?? 0);
+                    if ($pcs <= 0 || $mtr <= 0) {
+                        continue;
+                    }
+                    $k = (string) $mtr;
+                    $tally[$code][$pcs][$k] = ($tally[$code][$pcs][$k] ?? 0) + 1;
+                }
+            }
+
+            // Fallback for sorts not matched in the initial candidate chunk
+            $unmatchedSorts = [];
+            foreach ($candidatesByKey as $rk => $cands) {
+                $matched = false;
+                foreach ($cands as $c) {
+                    if (isset($tally[$c])) {
+                        $matched = true;
+                        break;
+                    }
+                }
+                if (!$matched && isset($itemsByRowKey[$rk])) {
+                    $unmatchedSorts[] = trim((string) $itemsByRowKey[$rk]['sortNo']);
+                }
+            }
+            $unmatchedSorts = array_values(array_unique(array_filter($unmatchedSorts)));
+
+            if (!empty($unmatchedSorts)) {
+                foreach (array_chunk($unmatchedSorts, 50) as $sortChunk) {
+                    $q = $db->table('PACKINGSLIP')
+                        ->whereNull('CANCELLEDDATE')
+                        ->where(function ($sub) use ($sortChunk) {
+                            foreach ($sortChunk as $s) {
+                                $sub->orWhere(\Illuminate\Support\Facades\DB::raw('TRIM(PRODUCTCODE)'), 'LIKE', 'PDF-' . $s . '-%')
+                                    ->orWhere(\Illuminate\Support\Facades\DB::raw('TRIM(PRODUCTCODE)'), 'LIKE', $s . '-%')
+                                    ->orWhere(\Illuminate\Support\Facades\DB::raw('TRIM(PRODUCTCODE)'), '=', 'PDF-' . $s)
+                                    ->orWhere(\Illuminate\Support\Facades\DB::raw('TRIM(PRODUCTCODE)'), '=', $s);
+                            }
+                        })
+                        ->select('PRODUCTCODE', 'NUMBEROFPIECES', 'BASEPRIMARYQUANTITY')
+                        ->get();
+                    foreach ($q as $r) {
+                        $r = $upper($r);
+                        $code = trim((string) $r['PRODUCTCODE']);
+                        $pcs = (int) ($r['NUMBEROFPIECES'] ?? 0);
+                        $mtr = (float) ($r['BASEPRIMARYQUANTITY'] ?? 0);
+                        if ($pcs <= 0 || $mtr <= 0) {
+                            continue;
+                        }
+                        $k = (string) $mtr;
+                        $tally[$code][$pcs][$k] = ($tally[$code][$pcs][$k] ?? 0) + 1;
+
+                        foreach ($itemsByRowKey as $rk => $it) {
+                            $s = trim((string) $it['sortNo']);
+                            if (str_starts_with($code, 'PDF-' . $s . '-') || str_starts_with($code, $s . '-') || $code === 'PDF-' . $s || $code === $s) {
+                                $candidatesByKey[$rk][] = $code;
+                            }
+                        }
+                    }
+                }
+            }
+
+            $pickMtr = function (array $byMtr) {
+                arsort($byMtr);
+                return (float) array_key_first($byMtr);
+            };
+
+            $allMatchedCodes = [];
+            $itemMatchedCodes = [];
+
+            foreach ($candidatesByKey as $rk => $cands) {
+                $matched = array_values(array_unique(array_filter($cands, fn($c) => isset($tally[$c]))));
+                if (empty($matched)) {
+                    continue;   // nothing in PACKINGSLIP for this product
+                }
+
+                usort($matched, function ($a, $b) use ($tally) {
+                    $aHas = isset($tally[$a][50]) || isset($tally[$a][100]);
+                    $bHas = isset($tally[$b][50]) || isset($tally[$b][100]);
+                    if ($aHas !== $bHas) {
+                        return $bHas ? 1 : -1;
+                    }
+                    $aCnt = array_sum($tally[$a][50] ?? []) + array_sum($tally[$a][100] ?? []);
+                    $bCnt = array_sum($tally[$b][50] ?? []) + array_sum($tally[$b][100] ?? []);
+                    return $bCnt <=> $aCnt;
+                });
+
+                $primaryCode = $matched[0];
+                $out[$rk]['code'] = $primaryCode;
+                $itemMatchedCodes[$rk] = $matched;
+                foreach ($matched as $mc) {
+                    $allMatchedCodes[$mc] = true;
+                }
+
+                foreach ($matched as $mc) {
+                    if (isset($tally[$mc][50])) {
+                        $out[$rk]['mtr50'] = $pickMtr($tally[$mc][50]);
+                        break;
+                    }
+                }
+                foreach ($matched as $mc) {
+                    if (isset($tally[$mc][100])) {
+                        $out[$rk]['mtr100'] = $pickMtr($tally[$mc][100]);
+                        break;
+                    }
+                }
+                // Only one of 50 / 100 exists in PACKINGSLIP: derive the other (a 100-pcs case = 2 × a 50-pcs case).
+                if ($out[$rk]['mtr50'] > 0 && $out[$rk]['mtr100'] == 0) {
+                    $out[$rk]['mtr100'] = round($out[$rk]['mtr50'] * 2, 2);
+                } elseif ($out[$rk]['mtr100'] > 0 && $out[$rk]['mtr50'] == 0) {
+                    $out[$rk]['mtr50'] = round($out[$rk]['mtr100'] / 2, 2);
+                }
+                // (the old "per piece × 50 / 100" guess from other piece counts is removed — it gave 12,210 / 11,470 Mtr)
+                $out[$rk]['source'] = ($out[$rk]['mtr50'] > 0 || $out[$rk]['mtr100'] > 0) ? 'packing' : 'none';
+            }
+
+            // Fallback: extract metre per piece from product name if still 0
+            foreach ($v['items'] as $it) {
+                $rk = (string) $it['rowKey'];
+                if ($out[$rk]['mtr50'] == 0 && $out[$rk]['mtr100'] == 0 && !empty($it['name'])) {
+                    if (
+                        preg_match('/(\d+(?:\.\d+)?)\s*(?:mtrs?|m\b)/i', $it['name'], $m) ||
+                        preg_match('/(?:Chaithanya|Rathna|Deluxe|NOR|NORMAL)\s*(\d+\.\d+)/i', $it['name'], $m)
+                    ) {
+                        $singleMtr = (float) $m[1];
+                        if ($singleMtr > 0 && $singleMtr < 50) {
+                            $out[$rk]['source'] = 'name';
+                            $out[$rk]['mtr50'] = round($singleMtr * 50, 2);
+                            $out[$rk]['mtr100'] = round($singleMtr * 100, 2);
+                        }
+                    }
+                }
+            }
+
+            // Available cases = Oracle count minus what Checker has already allocated in the CRM
+            if (!empty($allMatchedCodes)) {
+                $stock = app(\App\Services\PackingStock::class)->caseStock(array_keys($allMatchedCodes));
+                foreach ($out as $rk => $o) {
+                    $codes = $itemMatchedCodes[$rk] ?? [];
+                    if (!empty($codes)) {
+                        $sum50 = 0;
+                        $sum100 = 0;
+                        foreach ($codes as $c) {
+                            if (isset($stock[$c])) {
+                                $sum50 += $stock[$c]['avail50'] ?? 0;
+                                $sum100 += $stock[$c]['avail100'] ?? 0;
+                            }
+                        }
+                        $out[$rk]['avail50'] = $sum50;
+                        $out[$rk]['avail100'] = $sum100;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('packingMeters failed', ['error' => $e->getMessage()]);
+        }
+        // Customers get the metres per case (for the auto calculation) but never the stock figures.
+        if ($role === 'customer') {
+            foreach ($out as $k => $row) {
+                unset($out[$k]['avail50'], $out[$k]['avail100']);
+            }
+        }
+        return response()->json($out);
+    }
+
+    /**
+     * POST /api/blouse-available   Body: { items: [{ rowKey, sortNo, shadeNo }] }
+     * Available metres per Blouse row = Oracle stock - metres already allocated (same rule as Available Stock).
+     * Returns { "<rowKey>": <metres> }.
+     */
+    public function blouseAvailable(\Illuminate\Http\Request $request)
+    {
+        $role = optional($request->user())->role;
+        abort_unless(in_array($role, ['maker', 'checker', 'approver', 'admin'], true), 403, 'Not permitted.');
+
+        $v = $request->validate([
+            'items' => 'required|array|min:1|max:300',
+            'items.*.rowKey' => 'required|string|max:64',
+            'items.*.sortNo' => 'required',
+            'items.*.shadeNo' => 'nullable',
+        ]);
+
+        $sorts = collect($v['items'])->pluck('sortNo')->map(fn($x) => (string) $x)->unique()->values()->all();
+        $stockMap = app(OracleStock::class)->stockMapForSorts($sorts, ['BLW']);
+        $reservedMap = $this->reservedMtrBySortShade($sorts);
+
+        $out = [];
+        foreach ($v['items'] as $it) {
+            $key = strtoupper(trim((string) $it['sortNo'])) . '|' . strtoupper(trim((string) ($it['shadeNo'] ?? '')));
+            $out[$it['rowKey']] = max(0, (int) floor(($stockMap[$key] ?? 0) - ($reservedMap[$key] ?? 0)));
+        }
+
+        return response()->json($out);
     }
 }

@@ -92,6 +92,63 @@ class AllocationController extends Controller
      * PRICELIST.CODE rather than hardcoded — confirms they still exist /
      * are spelled exactly as Oracle has them. Cached 5 min.
      */
+
+    /** Tax templates Checker may pick on Marketing Review (see Batches.jsx TAX_TEMPLATES). */
+    public const TAX_TEMPLATE_CODES = [
+        '301',
+        '302',
+        '307',
+        '308',
+        '341',
+        '342',
+        '344',
+        '345',
+        '401',
+        '408',
+        '444',
+        '445',
+        '446',
+        '447',
+    ];
+
+    /**
+     * The tax template Checker actually chose for this line. Every line is created
+     * with the default 341, so until Checker submits the row there is NO choice
+     * yet -> null (dropdown stays blank).
+     */
+    private function savedTaxTemplate($allocation): ?string
+    {
+        if (!$allocation || ($allocation->CrmAllocationStatus ?? 'not_submitted') === 'not_submitted') {
+            return null;
+        }
+        $code = trim((string) ($allocation->TAXTEMPLATECODE ?? ''));
+        return $code !== '' ? $code : null;
+    }
+    /**
+     * Tax / CD Flag / Price / Delivery Point for one order line, as chosen by the
+     * END USER at checkout (stored on Orders.OrderDetails). Marketing Review is
+     * view-only for these. Orders placed before this change have no stored choice
+     * and fall back to whatever is on the staged line; Delivery Point is then null
+     * (the UI shows "-").
+     */
+    private function orderOptionFields($order, $allocation): array
+    {
+        $d = is_array($order->OrderDetails ?? null) ? $order->OrderDetails : [];
+
+        $tax = trim((string) ($d['TaxTemplate'] ?? ''));
+        $price = trim((string) ($d['PriceListCode'] ?? ''));
+        $dp = trim((string) ($d['DeliveryPoint'] ?? ''));
+        $pay = trim((string) ($d['PaymentMethod'] ?? ''));
+
+        return [
+            'taxTemplate' => $tax !== '' ? $tax : $this->savedTaxTemplate($allocation),
+            'cdFlag' => array_key_exists('CdFlag', $d) ? (bool) $d['CdFlag'] : (bool) ($allocation->CrmCdFlag ?? false),
+            'priceListCode' => $price !== '' ? $price : ($allocation->CrmPriceListCode ?? null),
+            'deliveryPoint' => $dp !== '' ? $dp : null,
+            'paymentMethod' => $pay !== '' ? $pay : null,
+        ];
+    }
+
     public function priceListOptions(Request $request)
     {
         $this->authorizeStaff($request);
@@ -165,6 +222,7 @@ class AllocationController extends Controller
 
         $customerIds = $orders->pluck('CustomerId')->unique()->values();
         $customers = Customer::whereIn('Id', $customerIds)->get()->keyBy('Id');
+        \App\Services\CustomerCodeResolver::preload($customers->pluck('OracleId'));
 
         // Keyed by OrderId now — each Order reads its own, independent
         // allocation record (see class-level note above). Allocation now
@@ -189,18 +247,20 @@ class AllocationController extends Controller
                 $allocation = null;
             }
 
+            $opts = $this->orderOptionFields($order, $allocation);
             $rows[] = [
                 'orderId' => $order->Id,
                 'customerId' => $customer->Id,
-                'code' => $customer->Code,
+                'code' => $this->displayCustomerCode($customer),
                 'name' => $customer->Name,
                 'district' => $customer->District,
                 'taluk' => $customer->Taluk,
                 'orderedQty' => (int) $order->Quantity,
                 'allocatedQty' => (int) ($allocation->USERPRIMARYQUANTITY ?? 0),
                 'meters' => $allocation->CrmMeters ?? '',
-                'cdFlag' => (bool) ($allocation->CrmCdFlag ?? false),
-                'priceListCode' => $allocation->CrmPriceListCode ?? null,
+                'cdFlag' => $opts['cdFlag'],
+                'priceListCode' => $opts['priceListCode'],
+                'taxTemplate' => $opts['taxTemplate'],
                 'inquiryDate' => $order->CreatedAt ? substr($order->CreatedAt, 0, 10) : null,
                 'orderNo' => $order->Code,
                 'officerName' => $order->CreatedBy ? ($officers->get($order->CreatedBy) ?? null) : null,
@@ -255,7 +315,7 @@ class AllocationController extends Controller
      * endpoint uses the same (ProductId, OrderId) lookup.
      *
      * Rows within each product are ordered PENDING / PARTIALLY ALLOCATED
-     * FIRST (System Admin: Not Submitted/Pending decisions first; Admin:
+     * FIRST (Approver: Not Submitted/Pending decisions first; Checker:
      * Not Allocated/Partial Allocated first), then by largest outstanding
      * quantity — so the Marketing Review table naturally surfaces the
      * work that still needs attention instead of already-settled rows.
@@ -274,23 +334,30 @@ class AllocationController extends Controller
      * deliveryPointName (ADDRESS.ADDRESSEE) and a combined `deliveryPoint`
      * ("<no> <name>") for the existing column.
      */
+
+        /** The code the Maker sees (Oracle NUMBERID = Customers.OracleId); falls back to the local code. */
+    private function displayCustomerCode($customer): ?string
+    {
+        return \App\Services\CustomerCodeResolver::forCustomer($customer);
+    }
+
     public function board(Request $request)
     {
         $this->authorizeStaff($request);
 
         // ── District scoping ────────────────────────────────────────────────
-        // Admin users are assigned to one or more districts (stored in
+        // Checker users are assigned to one or more districts (stored in
         // users.district as either a JSON array '["Madurai","Chennai"]' or a
         // plain string "Chennai"). They should only see orders for customers
         // whose Customer.District is in their assigned list.
         //
-        // System Admin (district = null) and super_admin see everything.
+        // Approver (district = null) and admin see everything.
         $user = $request->user();
         $adminDistricts = null; // null = no filter (see all)
-        // NOTE: Admin is NO LONGER limited to their own district here — every
-        // Admin sees every order. Narrowing by State / District is done with the
+        // NOTE: Checker is NO LONGER limited to their own district here — every
+        // Checker sees every order. Narrowing by State / District is done with the
         // filters on the Marketing Review page itself.
-        if (false && $user->role === 'admin') {
+        if (false && $user->role === 'checker') {
             $raw = $user->district;
             if ($raw !== null && $raw !== '') {
                 // Decode JSON array if stored as '["Madurai"]', else treat as
@@ -320,20 +387,20 @@ class AllocationController extends Controller
         $productsById = $allProducts->keyBy('Id');
 
         // ── Base orders query ────────────────────────────────────────────────
-        // For Admin: join Customers and restrict to their district(s).
-        // For System Admin / super_admin: no customer-district filter, BUT
+        // For Checker: join Customers and restrict to their district(s).
+        // For Approver / admin: no customer-district filter, BUT
         // only show orders that have at least one allocation with qty > 0
-        // (i.e. Admin has submitted something — System Admin has nothing to
-        // review on a row Admin hasn't touched yet).
+        // (i.e. Checker has submitted something — Approver has nothing to
+        // review on a row Checker hasn't touched yet).
         $ordersQuery = Order::whereIn('Status', ALLOCATION_ACTIVE_STATUSES);
 
         if (!empty($adminDistricts)) {
-            // Admin: only orders for customers in their district(s)
+            // Checker: only orders for customers in their district(s)
             $ordersQuery->whereHas('customer', function ($q) use ($adminDistricts) {
                 $q->whereIn('District', $adminDistricts);
             });
-        } elseif (in_array($user->role, ['system_admin', 'super_admin'])) {
-            // System Admin: only orders that Admin has actually allocated
+        } elseif (in_array($user->role, ['approver', 'admin'])) {
+            // Approver: only orders that Checker has actually allocated
             // (USERPRIMARYQUANTITY > 0 and status pending/approved/rejected).
             // Orders that are merely auto-staged (qty=0) are not visible here.
             $ordersQuery->whereExists(function ($q) {
@@ -373,6 +440,7 @@ class AllocationController extends Controller
 
         $customerIds = $orders->pluck('CustomerId')->unique()->values();
         $customers = Customer::whereIn('Id', $customerIds)->get()->keyBy('Id');
+        \App\Services\CustomerCodeResolver::preload($customers->pluck('OracleId'));
 
         // Delivery Point column — number AND name, each fetched in ONE batched
         // Oracle query (not per row):
@@ -425,9 +493,15 @@ class AllocationController extends Controller
                 // Oracle unreachable — name falls back to null.
             }
         }
+        // Available 50-pcs / 100-pcs cases per PACKINGSLIP product code (Dhoti / Shirting / Suiting).
+        $packingCodes = $orders->map(fn($o) => trim((string) ($o->OrderDetails['PackingCode'] ?? '')))->filter()->unique()->values()->all();
+        $caseStock = app(\App\Services\PackingStock::class)->caseStock($packingCodes);
 
         $officerIds = $orders->pluck('CreatedBy')->filter()->unique()->values();
         $officers = User::whereIn('id', $officerIds)->pluck('name', 'id');
+
+        // ERP Ref No (SALESORDERIBEAN.CODE) for orders already transferred to ERP.
+        $erpRefByOrderId = $this->erpRefNosForOrders($orders->pluck('Id')->all());
 
         // Keyed by (ProductId, then OrderId) — each Order reads its own,
         // independent allocation record. See the note on index() above.
@@ -439,7 +513,7 @@ class AllocationController extends Controller
             // string keys, but $order->Id (the lookup) is an integer. PHP array
             // key lookups are strict — "7" !== 7 — so ->get($order->Id) would
             // silently return null for every row, making allocationId null and
-            // savedAllocated 0 on the frontend even after Admin saved a qty.
+            // savedAllocated 0 on the frontend even after Checker saved a qty.
             ->map(fn($group) => $group->keyBy(fn($line) => (int) $line->CrmOrderId));
 
         $ordersByProduct = $orders->groupBy('ProductId');
@@ -490,16 +564,28 @@ class AllocationController extends Controller
                 $dpName = $deliveryPointNameByOracleId[$oracleKey] ?? null;
                 $dpCombined = trim(($dpNo ?? '') . ' ' . ($dpName ?? ''));
 
+                // Delivery Point column shows the customer's own address
+                // (Customers.Address; falls back to the first saved address).
+                $customerAddress = trim((string) ($customer->Address ?? ''));
+                if ($customerAddress === '' && is_array($customer->Addresses) && !empty($customer->Addresses[0])) {
+                    $first = $customer->Addresses[0];
+                    $customerAddress = trim((string) (is_array($first) ? ($first['address'] ?? '') : $first));
+                }
+
+                $opts = $this->orderOptionFields($order, $allocation);
+                $od = is_array($order->OrderDetails) ? $order->OrderDetails : [];
+                $pc = trim((string) ($od['PackingCode'] ?? ''));
                 $rows[] = [
                     'orderId' => $order->Id,
                     'customerId' => $customer->Id,
-                    'code' => $customer->Code,
+                    'code' => $this->displayCustomerCode($customer),
                     'name' => $customer->Name,
                     'district' => $customer->District,
                     'taluk' => $customer->Taluk,
                     'deliveryPointNo' => $dpNo,
                     'deliveryPointName' => $dpName,
-                    'deliveryPoint' => $dpCombined !== '' ? $dpCombined : null,
+                    // Delivery Point = what the END USER picked at checkout (ADDRESSLINE2); null -> "-".
+                    'deliveryPoint' => $opts['deliveryPoint'],
                     'orderedQty' => (int) $order->Quantity,
                     'allocatedQty' => (int) ($allocation->USERPRIMARYQUANTITY ?? 0),
                     'meters' => $allocation->CrmMeters ?? '',
@@ -507,8 +593,10 @@ class AllocationController extends Controller
                     'erpSentMtr' => (float) ($allocation->CrmErpSentQty ?? 0),
                     // Allocated Cases × Allocated Mtr for this order line.
                     'totalMtr' => round($this->lineMtrTotal($allocation), 2),
-                    'cdFlag' => (bool) ($allocation->CrmCdFlag ?? false),
-                    'priceListCode' => $allocation->CrmPriceListCode ?? null,
+                    'cdFlag' => $opts['cdFlag'],
+                    'priceListCode' => $opts['priceListCode'],
+                    'taxTemplate' => $opts['taxTemplate'],
+                    'paymentMethod' => $opts['paymentMethod'],
                     'inquiryDate' => $order->CreatedAt ? substr($order->CreatedAt, 0, 10) : null,
                     'orderNo' => $order->Code,
                     'officerName' => $order->CreatedBy ? ($officers->get($order->CreatedBy) ?? null) : null,
@@ -516,10 +604,22 @@ class AllocationController extends Controller
                     'status' => $allocation->CrmAllocationStatus ?? null,
                     'remarks' => $allocation->CrmRemarks ?? null,
                     'erpStatus' => $allocation->CrmErpStatus ?? 'not_transferred',
+                    'erpRefNo' => $erpRefByOrderId[(int) $order->Id] ?? null,
                     'decidedAt' => $allocation && $allocation->CrmDecidedAt ? $allocation->CrmDecidedAt->toDateTimeString() : null,
                     'erpTransferredAt' => $allocation && $allocation->CrmErpTransferredAt ? $allocation->CrmErpTransferredAt->toDateTimeString() : null,
                     'firstAllocatedAt' => $allocation && $allocation->CrmFirstAllocatedAt ? $allocation->CrmFirstAllocatedAt->toDateTimeString() : null,
                     'uom' => $orderUom,
+                    'isSplit' => isset($od['Qty50']) || isset($od['Qty100']),
+                    'mtrPerQty' => isset($od['MtrPerQty']) ? (float) $od['MtrPerQty'] : null,
+                    'qty50' => (int) ($od['Qty50'] ?? 0),
+                    'qty100' => (int) ($od['Qty100'] ?? 0),
+                    'mtr50' => (float) ($od['Mtr50'] ?? 0),
+                    'mtr100' => (float) ($od['Mtr100'] ?? 0),
+                    'requestedMtr' => isset($od['RequestedMtr']) ? (float) $od['RequestedMtr'] : null,
+                    'alloc50' => (int) ($allocation->CrmAlloc50 ?? 0),
+                    'alloc100' => (int) ($allocation->CrmAlloc100 ?? 0),
+                    'avail50' => ($pc !== '' && ($caseStock[$pc]['known'] ?? false)) ? $caseStock[$pc]['avail50'] : null,
+                    'avail100' => ($pc !== '' && ($caseStock[$pc]['known'] ?? false)) ? $caseStock[$pc]['avail100'] : null,
                 ];
             }
 
@@ -574,6 +674,69 @@ class AllocationController extends Controller
             'products' => $result,
             'grandTotalMtr' => $grandTotalMtr,
         ]);
+    }
+
+    /**
+     * orderId => ERP Ref No (SALESORDERIBEAN.CODE).
+     * Path: order -> transferred sale_order_line -> its header's
+     * CrmOracleImportCounter -> Oracle SALESORDERIBEAN.IMPORTAUTOCOUNTER.
+     * CODE is generated by the ERP after the transfer, so it can still be
+     * empty for a short while — those orders simply return no entry.
+     * If Oracle is unreachable the board still loads (no refs shown).
+     */
+    private function erpRefNosForOrders(array $orderIds): array
+    {
+        if (empty($orderIds)) {
+            return [];
+        }
+
+        $lines = SaleOrderLine::whereIn('CrmOrderId', $orderIds)
+            ->where('CrmErpStatus', 'erp_so_created')
+            ->whereNotNull('FATHERID')
+            ->get(['CrmOrderId', 'FATHERID']);
+        if ($lines->isEmpty()) {
+            return [];
+        }
+
+        // header RELATEDDEPENDENTID => Oracle IMPORTAUTOCOUNTER
+        $counterByFather = SaleOrderHeader::whereIn('RELATEDDEPENDENTID', $lines->pluck('FATHERID')->unique()->all())
+            ->whereNotNull('CrmOracleImportCounter')
+            ->pluck('CrmOracleImportCounter', 'RELATEDDEPENDENTID')
+            ->all();
+        if (empty($counterByFather)) {
+            return [];
+        }
+
+        $codeByCounter = [];
+        try {
+            foreach (array_chunk(array_values(array_unique($counterByFather)), 500) as $chunk) {
+                $rows = DB::connection('oracle')
+                    ->table('SALESORDERIBEAN')
+                    ->whereIn('IMPORTAUTOCOUNTER', $chunk)
+                    ->select('IMPORTAUTOCOUNTER as counter', 'CODE as code')
+                    ->get();
+                foreach ($rows as $row) {
+                    $r = array_change_key_case((array) $row, CASE_LOWER);
+                    $code = trim((string) ($r['code'] ?? ''));
+                    if ($code !== '') {
+                        $codeByCounter[(string) $r['counter']] = $code;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::warning('erpRefNosForOrders: Oracle lookup failed — ' . $e->getMessage());
+            return [];
+        }
+
+        $out = [];
+        foreach ($lines as $line) {
+            $counter = $counterByFather[$line->FATHERID] ?? null;
+            $code = $counter !== null ? ($codeByCounter[(string) $counter] ?? null) : null;
+            if ($code !== null) {
+                $out[(int) $line->CrmOrderId] = $code;
+            }
+        }
+        return $out;
     }
 
     /**
@@ -694,13 +857,13 @@ class AllocationController extends Controller
      * Allocated Mtr), and a row with no Mtr draws nothing. This check used
      * to compare the plain SUM of cases against Oracle stock, so rows
      * without Mtr (or lines already transferred) could trigger a false 422
-     * and stop the whole product from reaching System Admin. It now
+     * and stop the whole product from reaching Approver. It now
      * compares Cases × Mtr, the same way the page does.
      *
      * ── ERP-STATUS CARRY-OVER FIX ─────────────────────────────────────
      * A row can already be ErpStatus = 'erp_so_created' from a PREVIOUS,
      * smaller allocation (e.g. 700 of an 800-unit order was allocated,
-     * approved, and transferred). If Admin later tops that row up (e.g.
+     * approved, and transferred). If Checker later tops that row up (e.g.
      * +100 to reach the full 800) and clicks Approval, the extra 100
      * units have obviously never reached ERP — but without this check
      * ErpStatus would just sit at 'erp_so_created' forever, so the badge
@@ -723,7 +886,7 @@ class AllocationController extends Controller
      * ── METER LOCK (latest) ────────────────────────────────────────────
      * Once a row has been Approved (Status === 'approved') its Meters
      * figure is treated as final on the client (the Marketing Review UI
-     * stops letting Admin edit the box — see meterLocked in
+     * stops letting Checker edit the box — see meterLocked in
      * Batches.jsx/AllocationRow). Mirrored here defensively: if the
      * existing row is already 'approved', an incoming `meters` value is
      * ignored and the previously-saved figure is kept, so a stray/replay
@@ -743,8 +906,11 @@ class AllocationController extends Controller
             'allocations.*.customerId' => 'required|integer|exists:Customers,Id',
             'allocations.*.allocatedQty' => 'required|integer|min:0',
             'allocations.*.meters' => 'nullable|string|max:50',
+            'allocations.*.alloc50' => 'nullable|integer|min:0',
+            'allocations.*.alloc100' => 'nullable|integer|min:0',
             'allocations.*.cdFlag' => 'nullable|boolean',
             'allocations.*.priceListCode' => 'nullable|string|max:50',
+            'allocations.*.taxTemplate' => 'nullable|string|in:' . implode(',', self::TAX_TEMPLATE_CODES),
         ]);
 
         $product = Product::find($validated['productId']);
@@ -757,6 +923,33 @@ class AllocationController extends Controller
             $byOrder[$item['orderId']] = $item;
         }
         $orderIds = array_keys($byOrder);
+        // ── Meters are worked out from the ORDER, not typed ──────────────
+        //   Blouse                     : allocated qty × Mtr per Qty
+        //   Dhoti / Shirting / Suiting : 50-pcs cases × metres + 100-pcs cases × metres (PACKINGSLIP)
+        $ordersById = Order::whereIn('Id', $orderIds)->get()->keyBy('Id');
+        $splitInfo = [];    // orderId => [a50, a100, code]
+        $autoTotals = [];   // orderId => total Mtr
+        foreach ($byOrder as $oid => $item) {
+            $o = $ordersById->get((int) $oid);
+            $od = $o && is_array($o->OrderDetails) ? $o->OrderDetails : [];
+            if (isset($od['Qty50']) || isset($od['Qty100'])) {
+                $a50 = (int) ($item['alloc50'] ?? 0);
+                $a100 = (int) ($item['alloc100'] ?? 0);
+                if ($a50 > (int) ($od['Qty50'] ?? 0) || $a100 > (int) ($od['Qty100'] ?? 0)) {
+                    return response()->json(['message' => "Allocated 50 / 100 Pcs can't exceed what was requested (order {$o->Code})."], 422);
+                }
+                $qty = $a50 + $a100;
+                $total = round($a50 * (float) ($od['Mtr50'] ?? 0) + $a100 * (float) ($od['Mtr100'] ?? 0), 2);
+                $byOrder[$oid]['allocatedQty'] = $qty;
+                $byOrder[$oid]['meters'] = $qty > 0 ? (string) round($total / $qty, 4) : null;
+                $splitInfo[$oid] = ['a50' => $a50, 'a100' => $a100, 'code' => trim((string) ($od['PackingCode'] ?? ''))];
+                $autoTotals[$oid] = $total;
+            } elseif (isset($od['MtrPerQty'])) {
+                $qty = (int) $item['allocatedQty'];
+                $byOrder[$oid]['meters'] = (string) (float) $od['MtrPerQty'];
+                $autoTotals[$oid] = round($qty * (float) $od['MtrPerQty'], 2);
+            }
+        }
 
         // ── Stock-cap check ────────────────────────────────────────────────
         // Compare the net CHANGE in consumed stock against what's available,
@@ -779,7 +972,7 @@ class AllocationController extends Controller
 
         $consumedBySubmitted = 0;
         foreach ($byOrder as $oid => $item) {
-            $consumedBySubmitted += $this->projectedMtrTotal(
+            $consumedBySubmitted += $autoTotals[$oid] ?? $this->projectedMtrTotal(
                 $existingLines->get((int) $oid),
                 (int) $item['allocatedQty'],
                 $item['meters'] ?? null
@@ -791,7 +984,7 @@ class AllocationController extends Controller
         // $available is null when Oracle is unreachable AND local Quantity=0
         // (0 means "not synced from Oracle", not truly sold out). In that case
         // skip the stock cap — a spurious 422 here silently aborts the whole
-        // product from reaching System Admin. The ERP itself enforces stock at
+        // product from reaching Approver. The ERP itself enforces stock at
         // transfer time, so letting the allocation proceed is safe.
         if ($available !== null && $grandTotal > $available) {
             $shown = round($grandTotal, 2);
@@ -800,10 +993,35 @@ class AllocationController extends Controller
             ], 422);
         }
 
+        // ── Cases cap (Dhoti / Shirting / Suiting): 50 / 100-pcs cases still available ──
+        $wantCases = [];
+        foreach ($splitInfo as $si) {
+            if ($si['code'] === '') {
+                continue;
+            }
+            $wantCases[$si['code']][50] = ($wantCases[$si['code']][50] ?? 0) + $si['a50'];
+            $wantCases[$si['code']][100] = ($wantCases[$si['code']][100] ?? 0) + $si['a100'];
+        }
+        if (!empty($wantCases)) {
+            $caseStock = app(\App\Services\PackingStock::class)->caseStock(array_keys($wantCases), $existingLines->pluck('Id')->all());
+            foreach ($wantCases as $code => $w) {
+                if (!($caseStock[$code]['known'] ?? false)) {
+                    continue;   // no PACKINGSLIP data for this product — nothing to check against
+                }
+                if ($w[50] > $caseStock[$code]['avail50']) {
+                    return response()->json(['message' => "Only {$caseStock[$code]['avail50']} case(s) of 50 Pcs are available for this product."], 422);
+                }
+                if ($w[100] > $caseStock[$code]['avail100']) {
+                    return response()->json(['message' => "Only {$caseStock[$code]['avail100']} case(s) of 100 Pcs are available for this product."], 422);
+                }
+            }
+        }
+
         $submittedRows = [];
         $shortageOrderIds = [];
 
-        DB::transaction(function () use ($byOrder, $validated, $request, &$submittedRows, &$shortageOrderIds, $available) {
+        $lineIds = [];
+        DB::transaction(function () use ($byOrder, $validated, $request, &$submittedRows, &$shortageOrderIds, &$lineIds, $available, $splitInfo, $autoTotals) {
             foreach ($byOrder as $orderId => $item) {
                 $allocatedQty = $item['allocatedQty'];
 
@@ -812,11 +1030,11 @@ class AllocationController extends Controller
                     continue; // order/product/customer vanished, or ERP staging is disabled
                 }
 
-                // Guard: skip rows where Admin submitted qty=0 for an auto-staged
+                // Guard: skip rows where Checker submitted qty=0 for an auto-staged
                 // line that was never actually allocated (USERPRIMARYQUANTITY=0).
                 // These are created by stageOrder() when an order is placed, but
-                // Admin hasn't typed a value yet. Submitting them would create a
-                // pending row with qty=0 that System Admin can't see (their filter
+                // Checker hasn't typed a value yet. Submitting them would create a
+                // pending row with qty=0 that Approver can't see (their filter
                 // requires savedAllocated > 0) but which clutters the DB.
                 if ((int) $allocatedQty === 0 && (int) $line->USERPRIMARYQUANTITY === 0) {
                     // Nothing could be given to this order. If stock really is
@@ -824,7 +1042,9 @@ class AllocationController extends Controller
                     $shortageOrderIds[] = (int) $orderId;
                     continue;
                 }
-                $qtyChanged = (int) $line->USERPRIMARYQUANTITY !== (int) $allocatedQty;
+                $qtyChanged = (int) $line->USERPRIMARYQUANTITY !== (int) $allocatedQty
+                    || (isset($splitInfo[$orderId])
+                        && ((int) $line->CrmAlloc50 !== $splitInfo[$orderId]['a50'] || (int) $line->CrmAlloc100 !== $splitInfo[$orderId]['a100']));
                 $oldQty = (int) $line->USERPRIMARYQUANTITY;
                 $oldTotal = (float) $line->CrmTotalMtrQty > 0
                     ? (float) $line->CrmTotalMtrQty
@@ -834,14 +1054,14 @@ class AllocationController extends Controller
                 // either its status is null (legacy, pre-stageOrder flow) OR
                 // it was auto-staged by resolveLine() with qty=0 and still
                 // sits at 'pending' with nothing allocated. In both cases
-                // Admin is submitting for the very first time and Meters
+                // Checker is submitting for the very first time and Meters
                 // should be accepted freely.
                 //
-                // A "rejected resubmit" means Admin is re-clicking Approval
-                // on a row System Admin previously rejected, without
+                // A "rejected resubmit" means Checker is re-clicking Approval
+                // on a row Approver previously rejected, without
                 // necessarily changing the qty. The row must move back to
-                // 'pending' so System Admin can re-review it; without this,
-                // a rejected row stays rejected forever unless Admin happens
+                // 'pending' so Approver can re-review it; without this,
+                // a rejected row stays rejected forever unless Checker happens
                 // to change the qty first.
                 $isNew = $line->CrmAllocationStatus === null
                     || $line->CrmAllocationStatus === 'not_submitted'
@@ -871,7 +1091,7 @@ class AllocationController extends Controller
                 // no qty change, Meters is locked regardless of Status
                 // (pending/approved/rejected) — locking only kicked in at
                 // 'approved' before, which left it editable while the row
-                // sat Pending with System Admin.
+                // sat Pending with Approver.
                 if ($isNew || $qtyChanged) {
                     $attributes['CrmMeters'] = $item['meters'] ?? null;
                 }
@@ -881,12 +1101,17 @@ class AllocationController extends Controller
                 if ($qtyChanged) {
                     $attributes['CrmTotalMtrQty'] = $this->projectedMtrTotal($line, (int) $allocatedQty, $item['meters'] ?? null);
                 }
-                if (array_key_exists('cdFlag', $item)) {
-                    $attributes['CrmCdFlag'] = $item['cdFlag'] ? 1 : 0;
+                // Meters / Total Mtr come from the order (see above).
+                if (isset($autoTotals[$orderId])) {
+                    $attributes['CrmMeters'] = $item['meters'] ?? null;
+                    $attributes['CrmTotalMtrQty'] = $autoTotals[$orderId];
                 }
-                if (!empty($item['priceListCode'])) {
-                    $attributes['CrmPriceListCode'] = $item['priceListCode'];
+                if (isset($splitInfo[$orderId])) {
+                    $attributes['CrmAlloc50'] = $splitInfo[$orderId]['a50'];
+                    $attributes['CrmAlloc100'] = $splitInfo[$orderId]['a100'];
                 }
+                // Tax / CD Flag / Price are chosen by the END USER when the order is
+                // placed (see OrderController@storeCart) — they are view-only here.
 
                 if ($qtyChanged || $isRejectedResubmit) {
                     $attributes['CrmAllocationStatus'] = 'pending';
@@ -911,16 +1136,13 @@ class AllocationController extends Controller
 
                 $line->fill($attributes);
                 $line->save();
-                if (!empty($item['priceListCode'])) {
-                    SaleOrderHeader::where('RELATEDDEPENDENTID', $line->FATHERID)
-                        ->update(['CrmPriceListCode' => $item['priceListCode']]);
-                }
                 $this->consumeFifo($line);
+                $lineIds[(int) $orderId] = (int) $line->Id;
 
                 // Flow: ADMIN -> Allots (Allocates) Order -> CRM updates
-                // Order -> Email -> System Admin. Only rows that actually
+                // Order -> Email -> Approver. Only rows that actually
                 // moved back into 'pending' (i.e. genuinely need a fresh
-                // look from System Admin) are reported in the email —
+                // look from Approver) are reported in the email —
                 // an untouched, already-decided row re-saved with the
                 // same qty shouldn't re-notify anyone. Rejected resubmits
                 // also notify, since they've re-entered the pending queue.
@@ -934,7 +1156,7 @@ class AllocationController extends Controller
             }
         });
 
-        // Email to System Admins + in-app (bell) notifications are the slow part
+        // Email to Approvers + in-app (bell) notifications are the slow part
         // (SMTP round trips, one query per recipient). They don't affect the
         // saved allocation, so run them AFTER the response has been sent
         // instead of making the Approval button wait for them.
@@ -967,11 +1189,18 @@ class AllocationController extends Controller
         // this allocation immediately instead of waiting up to 60s.
         Cache::forget('available_stock_summary');
 
-        return response()->json(['message' => 'Allocation saved.']);
+        return response()->json([
+            'message' => 'Allocation saved.',
+            'lines' => array_map(
+                fn($orderId, $id) => ['orderId' => $orderId, 'id' => $id],
+                array_keys($lineIds),
+                array_values($lineIds)
+            ),
+        ]);
     }
 
     /**
-     * Emails every System Admin with a valid email address a summary of
+     * Emails every Approver with a valid email address a summary of
      * the rows just submitted for their review. Never blocks the
      * allocation save itself — a mail outage here just gets logged.
      */
@@ -991,10 +1220,10 @@ class AllocationController extends Controller
             ];
         }, $submittedRows);
 
-        $systemAdmins = User::where('role', 'system_admin')->whereNotNull('email')->get();
+        $systemAdmins = User::where('role', 'approver')->whereNotNull('email')->get();
 
         if ($systemAdmins->isEmpty()) {
-            Log::warning('Allocation notification skipped — no System Admin recipients found');
+            Log::warning('Allocation notification skipped — no Approver recipients found');
             return;
         }
 
@@ -1033,6 +1262,7 @@ class AllocationController extends Controller
         }
 
         $customers = Customer::whereIn('Id', $rows->keys())->get()->keyBy('Id');
+        \App\Services\CustomerCodeResolver::preload($customers->pluck('OracleId'));
 
         $productIds = Order::whereIn('CustomerId', $rows->keys())
             ->whereIn('Status', ALLOCATION_ACTIVE_STATUSES)
@@ -1071,7 +1301,7 @@ class AllocationController extends Controller
 
             $result[] = [
                 'customerId' => $customer->Id,
-                'code' => $customer->Code,
+                'code' => $this->displayCustomerCode($customer),
                 'name' => $customer->Name,
                 'district' => $customer->District,
                 'taluk' => $customer->Taluk,
@@ -1123,7 +1353,7 @@ class AllocationController extends Controller
 
         if ($ordered->isEmpty()) {
             return response()->json([
-                'customer' => ['id' => $customer->Id, 'code' => $customer->Code, 'name' => $customer->Name],
+                'customer' => ['id' => $customer->Id, 'code' => $this->displayCustomerCode($customer), 'name' => $customer->Name],
                 'products' => [],
             ]);
         }
@@ -1182,7 +1412,7 @@ class AllocationController extends Controller
         usort($rows, fn($a, $b) => $b['shortfall'] <=> $a['shortfall']);
 
         return response()->json([
-            'customer' => ['id' => $customer->Id, 'code' => $customer->Code, 'name' => $customer->Name, 'district' => $customer->District, 'taluk' => $customer->Taluk],
+            'customer' => ['id' => $customer->Id, 'code' => $this->displayCustomerCode($customer), 'name' => $customer->Name, 'district' => $customer->District, 'taluk' => $customer->Taluk],
             'products' => $rows,
         ]);
     }
@@ -1293,7 +1523,6 @@ class AllocationController extends Controller
                 $line->fill($attributes);
                 $line->save();
                 $this->consumeFifo($line);
-
                 if ($qtyChanged) {
                     $changedRows[] = ['orderId' => (int) $item['orderId'], 'allocatedQty' => (int) $item['allocatedQty']];
                 }
@@ -1400,6 +1629,7 @@ class AllocationController extends Controller
         }
 
         $allocations = $query->orderByDesc('IMPLASTUPDATEDATETIME')->get();
+        \App\Services\CustomerCodeResolver::preload($allocations->map(fn ($a) => $a->customer->OracleId ?? null));
 
         if ($search = $request->query('search')) {
             $q = mb_strtolower($search);
@@ -1407,7 +1637,8 @@ class AllocationController extends Controller
                 return str_contains(mb_strtolower($a->product->Name ?? ''), $q)
                     || str_contains(mb_strtolower($a->product->Code ?? ''), $q)
                     || str_contains(mb_strtolower($a->customer->Name ?? ''), $q)
-                    || str_contains(mb_strtolower($a->customer->Code ?? ''), $q);
+                    || str_contains(mb_strtolower($a->customer->Code ?? ''), $q)
+                    || str_contains(mb_strtolower((string) $this->displayCustomerCode($a->customer)), $q);
             })->values();
         }
 
@@ -1433,12 +1664,18 @@ class AllocationController extends Controller
                 'productName' => $a->product->Name ?? null,
                 'uom' => ($a->order->OrderDetails['UOM'] ?? null) ?: ($a->product->UOM ?? null),
                 'customerId' => $a->CrmCustomerId,
-                'customerCode' => $a->customer->Code ?? null,
+                'customerCode' => $this->displayCustomerCode($a->customer),
                 'customerName' => $a->customer->Name ?? null,
                 'orderId' => $a->CrmOrderId,
                 'orderNo' => $a->order->Code ?? null,
                 'inquiryDate' => ($a->order && $a->order->CreatedAt) ? substr((string) $a->order->CreatedAt, 0, 10) : null,
                 'requestedQty' => $a->order->Quantity ?? null,
+                'isSplit' => (($a->order->OrderDetails['Qty50'] ?? null) !== null) || (($a->order->OrderDetails['Qty100'] ?? null) !== null),
+                'qty50' => (int) ($a->order->OrderDetails['Qty50'] ?? 0),
+                'qty100' => (int) ($a->order->OrderDetails['Qty100'] ?? 0),
+                'alloc50' => (int) ($a->CrmAlloc50 ?? 0),
+                'alloc100' => (int) ($a->CrmAlloc100 ?? 0),
+                'totalMtr' => round($this->lineMtrTotal($a), 2),
                 'availableQty' => $rowAvailable,
                 'allocatedQty' => (int) $a->USERPRIMARYQUANTITY,
                 'meters' => $a->CrmMeters ?? '',
@@ -1459,7 +1696,7 @@ class AllocationController extends Controller
      * PATCH /api/allocations/{id}/decision
      * Body: { status?: 'approved'|'rejected', remarks?: string|null }
      *
-     * System Admin's tick (approved) / cross (rejected) action in the
+     * Approver's tick (approved) / cross (rejected) action in the
      * Marketing Review "Actions" column. Only allowed while the row is
      * still 'pending' when changing status — Remarks alone can be updated
      * at any time (the Remarks box is freeform and independent of the
@@ -1485,11 +1722,11 @@ class AllocationController extends Controller
         $validated = $request->validate([
             'status' => 'nullable|in:approved,rejected',
             'remarks' => 'nullable|string|max:2000',
-            // ── System Admin "Edit Allocation" (Sales Order page) ──
-            // Lets System Admin correct an already-allocated row's
-            // AllocatedQty/Meters after the fact — e.g. Admin only
+            // ── Approver "Edit Allocation" (Sales Order page) ──
+            // Lets Approver correct an already-allocated row's
+            // AllocatedQty/Meters after the fact — e.g. Checker only
             // partially allocated it, or a correction is needed once it's
-            // already sitting with (or past) System Admin. Independent of
+            // already sitting with (or past) Approver. Independent of
             // the status/remarks handling above; can be sent alone.
             'allocatedQty' => 'nullable|integer|min:0',
             'meters' => 'nullable|string|max:50',
@@ -1525,7 +1762,7 @@ class AllocationController extends Controller
             $allocation->CrmRemarks = $validated['remarks'];
         }
 
-        // ── System Admin qty/meter edit ──
+        // ── Approver qty/meter edit ──
         // Same available-stock cap store()/storeByCustomer() enforce: the
         // product's grand total allocated (every OTHER order's allocation
         // for this product, plus this row's NEW qty) can never exceed the
@@ -1599,9 +1836,9 @@ class AllocationController extends Controller
      * actually moved; anything else in the list is silently skipped.
      *
      * Same Order-status mirroring as decision() above, applied per
-     * allocation's own OrderId. Same Meter-lock-on-Approved effect as
-     * decision() too (enforced by store()/storeByCustomer() reading
-     * Status, not by anything special here).
+     * allocation's own OrderId — but done in ONE query, and the bell
+     * notifications run after the response has been sent, so approving
+     * many rows no longer makes the button wait.
      */
     public function bulkDecision(Request $request)
     {
@@ -1629,15 +1866,27 @@ class AllocationController extends Controller
             ]);
 
         $orderStatus = $validated['status'] === 'approved' ? 'approved' : 'declined';
-        $notifier = app(AllocationNotifier::class);
-        foreach ($targets as $t) {
-            if ($t->CrmOrderId) {
-                $this->cascadeOrderStatus($t->CrmOrderId, $orderStatus);
-                if ($order = Order::with('customer')->find($t->CrmOrderId)) {
-                    $notifier->decided($order, $validated['status'], $request->user());
-                }
-            }
+        $orderIds = $targets->pluck('CrmOrderId')->filter()->map(fn($v) => (int) $v)->unique()->values()->all();
+
+        // One query instead of one per row.
+        if (!empty($orderIds)) {
+            Order::whereIn('Id', $orderIds)
+                ->whereIn('Status', ALLOCATION_ACTIVE_STATUSES)
+                ->update(['Status' => $orderStatus]);
         }
+
+        // Bell notifications run AFTER the response is sent.
+        $actor = $request->user();
+        $status = $validated['status'];
+        app()->terminating(function () use ($orderIds, $status, $actor) {
+            try {
+                $notifier = app(AllocationNotifier::class);
+                Order::with('customer')->whereIn('Id', $orderIds)->get()
+                    ->each(fn($o) => $notifier->decided($o, $status, $actor));
+            } catch (\Throwable $e) {
+                Log::warning('Post-decision notifications failed', ['error' => $e->getMessage()]);
+            }
+        });
 
         Cache::forget('available_stock_summary');
 
@@ -1706,8 +1955,8 @@ class AllocationController extends Controller
      * with why, so a partial failure is never silent.
      *
      * Same Order-status mirroring as erpTransfer() above (-> 'processing'),
-     * applied per allocation's own OrderId, only for rows that actually
-     * transferred successfully.
+     * applied for rows that actually transferred successfully — in ONE
+     * query, with the bell notifications sent after the response.
      */
     public function bulkErpTransfer(Request $request, OracleSalesOrderTransfer $transfer)
     {
@@ -1725,20 +1974,38 @@ class AllocationController extends Controller
 
         $succeeded = [];
         $failed = [];
+        $orderIds = [];
 
         foreach ($rows as $row) {
             $result = $transfer->transferLine($row, $request->user());
             if ($result['success']) {
                 $succeeded[] = $row->Id;
                 if ($row->CrmOrderId) {
-                    $this->cascadeOrderStatus($row->CrmOrderId, 'processing');
-                    if ($order = Order::with('customer')->find($row->CrmOrderId)) {
-                        app(AllocationNotifier::class)->erpCreated($order, $request->user());
-                    }
+                    $orderIds[] = (int) $row->CrmOrderId;
                 }
             } else {
                 $failed[] = ['id' => $row->Id, 'message' => $result['message']];
             }
+        }
+
+        $orderIds = array_values(array_unique($orderIds));
+        if (!empty($orderIds)) {
+            // One status update for all transferred orders.
+            Order::whereIn('Id', $orderIds)
+                ->whereIn('Status', ALLOCATION_ACTIVE_STATUSES)
+                ->update(['Status' => 'processing']);
+
+            // Notifications after the response has been sent.
+            $actor = $request->user();
+            app()->terminating(function () use ($orderIds, $actor) {
+                try {
+                    $notifier = app(AllocationNotifier::class);
+                    Order::with('customer')->whereIn('Id', $orderIds)->get()
+                        ->each(fn($o) => $notifier->erpCreated($o, $actor));
+                } catch (\Throwable $e) {
+                    Log::warning('Post-ERP-transfer notifications failed', ['error' => $e->getMessage()]);
+                }
+            });
         }
 
         $message = count($succeeded) . ' row(s) transferred.';
@@ -1758,11 +2025,11 @@ class AllocationController extends Controller
 
 
 
-    /** Only System Admin may give final approval/rejection or push to ERP. */
+    /** Only Approver may give final approval/rejection or push to ERP. */
     private function authorizeSystemAdmin(Request $request): void
     {
         $role = $request->user()->role ?? null;
-        abort_unless($role === 'system_admin', 403, 'Only System Admin can perform this action.');
+        abort_unless($role === 'approver', 403, 'Only Approver can perform this action.');
     }
 
     /**
@@ -1874,7 +2141,7 @@ class AllocationController extends Controller
                 // the old product_allocations backfill), never a real
                 // allocation for this order. Self-heal it to a clean,
                 // never-touched state — qty/status/meters/remarks/ERP all
-                // reset — rather than letting Admin unknowingly submit its
+                // reset — rather than letting Checker unknowingly submit its
                 // stale numbers as if they were their own new allocation.
                 $customerMismatch = $line->CrmCustomerId !== null && (int) $line->CrmCustomerId !== (int) $order->CustomerId;
 
@@ -1994,14 +2261,14 @@ class AllocationController extends Controller
         return response()->json(['message' => 'Order removed from Sales Order.']);
     }
 
-    /** Only Admin / System Admin may view or set allocations; Super Admin can view but not save. */
+    /** Only Checker / Approver may view or set allocations; Admin can view but not save. */
     private function authorizeStaff(Request $request): void
     {
         $role = $request->user()->role ?? null;
-        abort_unless(in_array($role, ['admin', 'system_admin', 'super_admin'], true), 403, 'Not permitted.');
+        abort_unless(in_array($role, ['checker', 'approver', 'admin'], true), 403, 'Not permitted.');
 
         if ($request->isMethod('post')) {
-            abort_if($role === 'super_admin', 403, 'Super Admin is read-only.');
+            abort_if($role === 'admin', 403, 'Admin is read-only.');
         }
     }
 

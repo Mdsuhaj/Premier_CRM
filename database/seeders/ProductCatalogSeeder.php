@@ -98,7 +98,7 @@ class ProductCatalogSeeder extends Seeder
 
     public function run(): void
     {
-        $creatorId = \DB::table('users')->where('role', 'super_admin')->value('id')
+        $creatorId = \DB::table('users')->where('role', 'admin')->value('id')
             ?? \DB::table('users')->orderBy('id')->value('id');
 
         foreach (Product::pluck('Code') as $existingCode) {

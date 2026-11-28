@@ -16,8 +16,8 @@ class CreditLimitController extends Controller
      * One row per customer who currently has a billed (dispatched+),
      * not-yet-fully-paid order — their credit limit, running outstanding
      * balance, and every unpaid order with its own days-overdue count.
-     * Scoped the same way Orders/Invoices are (End User: own Taluk,
-     * Admin: own District, System/Super Admin: everything).
+     * Scoped the same way Orders/Invoices are (Maker: own Taluk,
+     * Checker: own District, System/Admin: everything).
      *
      * Query params:
      *   overdueMin = 30 | 60 | 90  → only customers whose worst overdue
@@ -26,18 +26,14 @@ class CreditLimitController extends Controller
     public function index(Request $request)
     {
         $caller = $request->user();
-        if (!$caller || !in_array($caller->role, ['admin', 'system_admin', 'super_admin', 'end_user'], true)) {
+        if (!$caller || !in_array($caller->role, ['checker', 'approver', 'admin', 'maker'], true)) {
             return response()->json(['message' => 'Not permitted.'], 403);
         }
 
         $customerQuery = Customer::query();
-        if ($caller->role === 'end_user') {
+        if ($caller->role === 'maker') {
             $taluks = $this->callerAreas($caller, 'Taluk');
             $customerQuery->whereIn('Taluk', $taluks->isEmpty() ? [''] : $taluks);
-        }
-        if ($caller->role === 'admin') {
-            $districts = $this->callerAreas($caller, 'District');
-            $customerQuery->whereIn('District', $districts->isEmpty() ? [''] : $districts);
         }
 
         $customerIds = $customerQuery->pluck('Id');
@@ -49,13 +45,15 @@ class CreditLimitController extends Controller
             ->orderBy('PaymentDueDate')
             ->get();
 
+        \App\Services\CustomerCodeResolver::preload($unpaidOrders->map(fn ($x) => $x->customer->OracleId ?? null));
+
         $byCustomer = [];
         foreach ($unpaidOrders as $o) {
             $cid = $o->CustomerId;
             if (!isset($byCustomer[$cid])) {
                 $byCustomer[$cid] = [
                     'customerId'     => $cid,
-                    'customerCode'   => $o->customer->Code ?? null,
+                    'customerCode'   => \App\Services\CustomerCodeResolver::forCustomer($o->customer),
                     'customerName'   => $o->customer->Name ?? '—',
                     'phone'          => $o->customer->Phone ?? null,
                     'district'       => $o->customer->District ?? null,

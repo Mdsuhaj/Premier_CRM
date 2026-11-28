@@ -24,18 +24,36 @@ class SaleOrderLine extends Model
     protected $guarded = ['Id'];
 
     protected $casts = [
-        'CrmDecidedAt'        => 'datetime',
+        'CrmDecidedAt' => 'datetime',
         'CrmFirstAllocatedAt' => 'datetime',
         'CrmErpTransferredAt' => 'datetime',
     ];
 
     /** CRM-only columns — never part of the ERP export. */
     public const CRM_ONLY_COLUMNS = [
-        'Id', 'CrmOrderId', 'CrmProductId', 'CrmCustomerId', 'CrmAllocatedBy',
-        'CrmAllocationStatus', 'CrmRemarks', 'CrmErpStatus', 'CrmDecidedBy',
-        'CrmDecidedAt', 'CrmErpTransferredAt', 'CrmMeters', 'CrmFirstAllocatedAt',
-        'CrmOracleImportCounter', 'CrmOracleRelatedDependentId',  'CrmCdFlag',
-        'CrmPriceListCode','CrmTotalMtrQty', 'CrmErpSentQty', 'CrmErpSentCases',
+        'Id',
+        'CrmOrderId',
+        'CrmProductId',
+        'CrmCustomerId',
+        'CrmAllocatedBy',
+        'CrmAllocationStatus',
+        'CrmRemarks',
+        'CrmErpStatus',
+        'CrmDecidedBy',
+        'CrmDecidedAt',
+        'CrmErpTransferredAt',
+        'CrmMeters',
+        'CrmFirstAllocatedAt',
+        'CrmOracleImportCounter',
+        'CrmOracleRelatedDependentId',
+        'CrmCdFlag',
+        'CrmPriceListCode',
+        'CrmTotalMtrQty',
+        'CrmErpSentQty',
+        'CrmErpSentCases',
+        'CrmAlloc50',
+        'CrmAlloc100',
+        'CrmPackingCode',
     ];
 
     public function header()

@@ -10,12 +10,12 @@ use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
 
 /**
- * Sent to the Admin(s) covering a customer's District whenever a new
+ * Sent to the Checker(s) covering a customer's District whenever a new
  * order is created — whether it was placed by the Customer directly
- * (cart checkout) or by an End User on the customer's behalf.
+ * (cart checkout) or by a Maker on the customer's behalf.
  *
- * Flow: CUSTOMER -> Places Order -> CRM creates Order -> Email -> Admin
- * Flow: END USER  -> Places Order -> CRM creates Order -> Email -> Admin
+ * Flow: CUSTOMER -> Places Order -> CRM creates Order -> Email -> Checker
+ * Flow: END USER  -> Places Order -> CRM creates Order -> Email -> Checker
  */
 class OrderPlacedAdminMail extends Mailable
 {

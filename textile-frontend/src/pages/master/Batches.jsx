@@ -1,19 +1,19 @@
 // src/pages/master/Batches.jsx
 //
 // Marketing Review — Quantity Allocation + Final Approval console.
-// Admin allocates available stock to each order line and clicks "Approval";
-// that hands the row to System Admin as Status = 'pending'. System Admin
+// Checker allocates available stock to each order line and clicks "Approval";
+// that hands the row to Approver as Status = 'pending'. Approver
 // approves / rejects (Actions column), can leave Remarks, and pushes Approved
 // rows to ERP with "Transfer to ERP". Every allocation is keyed by
 // (ProductId, OrderId) on the server, so orders never share qty/status.
 //
-// Allocation Status is role-specific: Admin sees the stock position (Fully /
-// Partial / Not Allocated / Stock Shortage); System Admin sees the approval
+// Allocation Status is role-specific: Checker sees the stock position (Fully /
+// Partial / Not Allocated / Stock Shortage); Approver sees the approval
 // state (Pending / Approved / Rejected / Not Submitted).
 //
 // Meter column: free-text manual figure per order. Available Stock is consumed
 // at (Allocated Cases × Allocated Mtr); a row with no Mtr does not draw stock.
-// CD Flag is a per-row Yes/No dropdown (client-side for now).
+// CD Flag / Tax / Price / Delivery Point: read-only (set by the end user).
 //
 // Partial orders: a partially allocated order (some qty saved, some still
 // owed) gets a chevron in its first column. Opening it shows a "balance" row
@@ -21,12 +21,16 @@
 // board for 48 hours from its first allocation.
 //
 // ── CHANGES IN THIS VERSION ──
+// 0. Tax / CD Flag / Price / Delivery Point are now chosen by the END USER at
+//    checkout (pages/end-user/CartCheckout.jsx). They are VIEW-ONLY here for
+//    Checker and Approver — no dropdowns, nothing from them is sent on
+//    Approval. Delivery Point shows the address the end user picked, or "-".
 // 1. Allocated Mtr can only be entered after Allocated Qty (alert otherwise).
 //    Clearing the qty also clears the Mtr.
 // 2. Partial orders (within the 48h window) sort to the top, newest first.
 //    Only the PARENT row is orange; the balance (dropdown) row is white like
 //    other rows, and neither changes colour on hover.
-// 3. Admin submit: inputs of products that failed are kept (only submitted
+// 3. Checker submit: inputs of products that failed are kept (only submitted
 //    rows are cleared), and the page scrolls up so the message is visible.
 // 4. CD Flag / Price reversed: the partial parent is editable until submitted
 //    and read-only after; the balance row's CD Flag / Price is editable.
@@ -42,8 +46,18 @@
 //    sends deliveryPointNo / deliveryPointName / deliveryPoint).
 // 9. PRODUCT CODE / PRODUCT NAME: only the first 5 words are shown, followed
 //    by "...". Hovering shows a card with the full Product Code and Product
-//    Name. Applies to Admin + System Admin, Product Wise + Customer Wise
+//    Name. Applies to Checker + Approver, Product Wise + Customer Wise
 //    (see truncateWords() and the <HoverCard> component at the bottom).
+// 10. AVAILABLE CASES column (next to "Available Stock in Mtr"): for
+//    Dhoti / Shirting / Suiting (split) lines it shows the 50 Pcs / 100 Pcs
+//    cases still available (net of what is typed). Requested Qty also shows
+//    the 50 / 100 split and "Req. Mtr". Split lines get two quantity boxes
+//    (50 Pcs / 100 Pcs) and an auto-calculated Total Mtr. The column is
+//    hidden on the Blouse tab (see showCasesColumn).
+// 11. SPEED: background refreshes (after Approval, after Transfer to ERP,
+//    on the "allocation updated" event) are QUIET — loadBoard(true) keeps the
+//    table on screen instead of flashing "Loading…". Transfer to ERP also
+//    updates the rows on screen straight away.
 import { useEffect, useMemo, useRef, useState, Fragment } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -57,12 +71,14 @@ import * as XLSX from "xlsx";
 import Layout from "../../components/AppLayout";
 import API from "../../services/api";
 import { INDIA_STATES, districtsOfState, stateOfDistrict, sameName } from "../../data/indiaStatesDistricts";
+import { taxRemark, paymentRemark } from "../../utils/orderOptions";
 
 const DRAFT_STORAGE_KEY = "premier_mr_draft";
 const PARTIAL_WINDOW_HOURS = 48;
-const DEFAULT_PRICE_CODE = "DOMESTIC";
 // Orange used for the PARTIAL PARENT row only (the balance row stays white).
 const PARTIAL_ROW_BG = "#FFF6E5";
+const SPLIT_COLOR = "#1D6FE8";    // 50 Pcs / 100 Pcs lines
+const REQ_MTR_COLOR = "#E8590C";  // "Req. Mtr" line
 
 const ADMIN_STATUS_OPTIONS = [
   { value: "", label: "All" },
@@ -143,21 +159,42 @@ const DUMMY_SHADE_NOS = ["SH-101", "SH-102", "SH-103", "SH-104", "SH-105", "SH-1
 const sortNoFallback = (product) => product?.Code || "—";
 const shadeNoFor = (product, seed) => product?.ShadeNo || DUMMY_SHADE_NOS[seed % DUMMY_SHADE_NOS.length];
 
-// ── Dummy Tax / Payment / Delivery Point (CD Flag is a real dropdown) ──
-const DUMMY_TAX = ["5%", "12%", "18%", "28%"];
-const DUMMY_PAYMENT_TERMS = ["Advance", "Credit 15 Days", "Credit 30 Days", "Credit 45 Days"];
-const DUMMY_DELIVERY_POINTS = ["Madurai Warehouse", "EB4 Dispatch Warehouse", "Customer Godown", "Direct Ex-Mill"];
+
 function seedFromKey(key) {
   let h = 0;
   const s = String(key || "");
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return h;
 }
-const dummyTax = (key) => DUMMY_TAX[seedFromKey(key) % DUMMY_TAX.length];
-const dummyPayment = (key) => DUMMY_PAYMENT_TERMS[seedFromKey(`${key}-pay`) % DUMMY_PAYMENT_TERMS.length];
-const dummyDeliveryPoint = (key) => DUMMY_DELIVERY_POINTS[seedFromKey(`${key}-dp`) % DUMMY_DELIVERY_POINTS.length];
+
+
 
 const todayStr = () => new Date().toISOString().slice(0, 10);
+
+// Local-date helpers for the "Last 7 Days" card portions.
+const localYmd = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const daysAgoStr = (n) => {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return localYmd(d);
+};
+// This calendar month (1st -> last day, by Enquiry Date), e.g. "Oct 01 - Oct 31".
+const monthBounds = () => {
+  const n = new Date();
+  return { start: new Date(n.getFullYear(), n.getMonth(), 1), end: new Date(n.getFullYear(), n.getMonth() + 1, 0) };
+};
+const monthRangeLabel = () => {
+  const { start, end } = monthBounds();
+  const f = (d) => `${d.toLocaleString("en-US", { month: "short" })} ${String(d.getDate()).padStart(2, "0")}`;
+  return `${f(start)} - ${f(end)}`;
+};
+const inThisMonth = (ymd) => {
+  if (!ymd) return false;
+  const { start, end } = monthBounds();
+  const v = String(ymd).slice(0, 10);
+  return v >= localYmd(start) && v <= localYmd(end);
+};
 
 const formatEnquiryDate = (d) => {
   if (!d) return "—";
@@ -259,8 +296,8 @@ export default function Batches() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const role = localStorage.getItem("role") || "";
-  const canManage = ["admin", "system_admin"].includes(role);
-  const isSystemAdminRole = role === "system_admin";
+  const canManage = ["checker", "approver"].includes(role);
+  const isSystemAdminRole = role === "approver";
 
   // From Order List's "Allocated" action: /master/batches?enquiry=ORD-1045&focus=45,46
   const focusEnquiry = searchParams.get("enquiry") || "";
@@ -297,9 +334,8 @@ export default function Batches() {
   const [allocInputs, setAllocInputs] = useState({});
   const [remarksInputs, setRemarksInputs] = useState({});
   const [meterInputs, setMeterInputs] = useState({});
-  const [cdFlagInputs, setCdFlagInputs] = useState({});
-  const [priceCodeInputs, setPriceCodeInputs] = useState({});
-  const [priceCodeOptions, setPriceCodeOptions] = useState(["TLODOM", "DOMESTIC"]);
+  const [splitInputs, setSplitInputs] = useState({});   // Dhoti/Shirting/Suiting: typed { a50, a100 } per row
+  const monthLabel = monthRangeLabel();
   const [busyDecision, setBusyDecision] = useState(() => new Set());
   const [expandedProducts, setExpandedProducts] = useState({});
   const [selectedRows, setSelectedRows] = useState(() => new Set());
@@ -314,9 +350,12 @@ export default function Batches() {
   // overlapping refreshes can't leave the page stuck on "Loading…" or show
   // older data over newer data.
   const boardReqRef = useRef(0);
-  const loadBoard = async () => {
+  const loadBoard = async (silent = false) => {
     const reqId = ++boardReqRef.current;
-    setLoading(true); setError("");
+    // `silent === true` only: the Search button passes a click event here.
+    const quiet = silent === true;
+    // A quiet (background) refresh keeps the table on screen instead of "Loading…".
+    if (!quiet) { setLoading(true); setError(""); }
     try {
       const boardRes = await API.get("/allocations/board");
       if (reqId !== boardReqRef.current) return;
@@ -379,36 +418,44 @@ export default function Batches() {
             erpSentMtr: Number(c.erpSentMtr) || 0,
             cdFlag: c.cdFlag ? "Yes" : "No",
             priceListCode: c.priceListCode || "",
+            taxTemplate: c.taxTemplate ? String(c.taxTemplate) : "",
+            paymentMethod: c.paymentMethod ? String(c.paymentMethod) : "",
             erpStatus: c.erpStatus || "not_transferred",
             decidedAt: c.decidedAt || null,
             erpTransferredAt: c.erpTransferredAt || null,
             firstAllocatedAt: c.firstAllocatedAt || null,
+            isSplit: !!c.isSplit,
+            mtrPerQty: c.mtrPerQty != null ? Number(c.mtrPerQty) : null,
+            qty50: Number(c.qty50) || 0,
+            qty100: Number(c.qty100) || 0,
+            mtr50: Number(c.mtr50) || 0,
+            mtr100: Number(c.mtr100) || 0,
+            requestedMtr: c.requestedMtr != null ? Number(c.requestedMtr) : null,
+            alloc50: Number(c.alloc50) || 0,
+            alloc100: Number(c.alloc100) || 0,
+            avail50: c.avail50 != null ? Number(c.avail50) : null,
+            avail100: c.avail100 != null ? Number(c.avail100) : null,
           });
         });
       });
       setRows(flat);
     } catch (err) {
       if (reqId !== boardReqRef.current) return;
-      setError(err.response?.data?.message || "Failed to load Marketing Review data.");
+      // A failed quiet refresh must not wipe a message the user is reading.
+      if (!quiet) setError(err.response?.data?.message || "Failed to load Marketing Review data.");
     } finally {
-      if (reqId === boardReqRef.current) setLoading(false);
+      if (reqId === boardReqRef.current && !quiet) setLoading(false);
     }
   };
 
-  // Sales Officer = real End Users. (State / District come from the built-in India list.)
+  // Sales Officer = real Makers. (State / District come from the built-in India list.)
   const loadFilters = async () => {
     try {
-      const empRes = await API.get("/employees", { params: { role: "end_user" } });
+      const empRes = await API.get("/employees", { params: { role: "maker" } });
       const employees = empRes.data?.data || empRes.data || [];
       setOfficerOptions(employees.map((e) => e.Name || e.name).filter(Boolean));
     } catch {
       setOfficerOptions([]);
-    }
-    try {
-      const priceRes = await API.get("/allocations/price-list-options");
-      if (Array.isArray(priceRes.data) && priceRes.data.length) setPriceCodeOptions(priceRes.data);
-    } catch {
-      // keep the TLODOM/DOMESTIC fallback already in state
     }
   };
 
@@ -416,7 +463,7 @@ export default function Batches() {
   useEffect(() => { setSelectedRows(new Set()); }, [customerSearch, enquiryNoSearch, productSearch, inquiryDate, viewBy, globalSearch, stateFilter, districtFilter, officerFilter, allocStatusFilter, uomStatusFilter]);
 
   useEffect(() => {
-    const refresh = () => loadBoard();
+    const refresh = () => loadBoard(true);
     const onStorage = (e) => { if (e.key === "premier_mr_dirty") refresh(); };
     window.addEventListener("premier-allocation-updated", refresh);
     window.addEventListener("storage", onStorage);
@@ -441,7 +488,7 @@ export default function Batches() {
     // eslint-disable-next-line
   }, [rows]);
 
-  // System Admin only reviews lines Admin has actually submitted with qty.
+  // Approver only reviews lines Checker has actually submitted with qty.
   const boardRows = useMemo(() => {
     if (!isSystemAdminRole) return rows;
     return rows.filter((r) => r.allocationId && r.savedAllocated > 0);
@@ -461,8 +508,6 @@ export default function Batches() {
         if (draft.allocInputs) setAllocInputs(keepLive(draft.allocInputs));
         if (draft.remarksInputs) setRemarksInputs(keepLive(draft.remarksInputs));
         if (draft.meterInputs) setMeterInputs(keepLive(draft.meterInputs));
-        if (draft.cdFlagInputs) setCdFlagInputs(keepLive(draft.cdFlagInputs));
-        if (draft.priceCodeInputs) setPriceCodeInputs(keepLive(draft.priceCodeInputs));
       }
     } catch {
       // ignore malformed/missing draft
@@ -481,8 +526,54 @@ export default function Batches() {
     return row.savedAllocated + boxValue;
   };
   const remarksFor = (row) => (row.key in remarksInputs ? remarksInputs[row.key] : (row.remarks || ""));
+  // Dhoti / Shirting / Suiting: typed ADDITIONAL 50-pcs / 100-pcs cases for a row.
+  const splitFor = (row) => splitInputs[row.key] || { a50: 0, a100: 0 };
+  const setSplit = (row, bucket, val) => {
+    const left = bucket === "a50" ? Math.max(0, row.qty50 - row.alloc50) : Math.max(0, row.qty100 - row.alloc100);
+    const avail = bucket === "a50" ? row.avail50 : row.avail100;
+    let cap = avail != null ? Math.min(left, avail) : left;
 
-  // A partial order that is locked for Admin (already submitted, not rejected).
+    // Also limited by the Mtr stock that is left for this product.
+    const cur = splitFor(row);
+    const mtrPer = bucket === "a50" ? row.mtr50 : row.mtr100;
+    const otherUse = bucket === "a50" ? cur.a100 * row.mtr100 : cur.a50 * row.mtr50;
+    const ownUse = cur.a50 * row.mtr50 + cur.a100 * row.mtr100;
+    const liveAvailable = liveAvailableByProduct.get(row.productId) ?? row.poolAvailable;
+    let stockLimited = false;
+    if (mtrPer > 0) {
+      const stockCap = Math.max(0, Math.floor((liveAvailable + ownUse - otherUse) / mtrPer));
+      if (stockCap < cap) { cap = stockCap; stockLimited = true; }
+    }
+
+    const typed = Number(val) || 0;
+    if (stockLimited && typed > cap) {
+      window.alert(cap <= 0
+        ? "No stock left to allocate for this product."
+        : `Only ${cap} case(s) can be allocated with the stock left.`);
+    }
+    const next = { ...cur, [bucket]: Math.max(0, Math.min(typed, cap)) };
+    setSplitInputs((st) => ({ ...st, [row.key]: next }));
+    setAllocInputs((st) => ({ ...st, [row.key]: next.a50 + next.a100 }));   // keeps the existing submit logic working
+  };
+  const autoAllocateSplit = (row) => {
+    const l50 = Math.max(0, row.qty50 - row.alloc50);
+    const l100 = Math.max(0, row.qty100 - row.alloc100);
+    let a50 = row.avail50 != null ? Math.min(l50, row.avail50) : l50;
+    let a100 = row.avail100 != null ? Math.min(l100, row.avail100) : l100;
+
+    // Never go past the Mtr stock that is left (50-pcs first, then 100-pcs).
+    const cur = splitFor(row);
+    const ownUse = cur.a50 * row.mtr50 + cur.a100 * row.mtr100;
+    let stockLeft = Math.max(0, (liveAvailableByProduct.get(row.productId) ?? row.poolAvailable) + ownUse);
+    if (row.mtr50 > 0) a50 = Math.min(a50, Math.floor(stockLeft / row.mtr50));
+    stockLeft -= a50 * row.mtr50;
+    if (row.mtr100 > 0) a100 = Math.min(a100, Math.floor(stockLeft / row.mtr100));
+
+    setSplitInputs((st) => ({ ...st, [row.key]: { a50, a100 } }));
+    setAllocInputs((st) => ({ ...st, [row.key]: a50 + a100 }));
+  };
+
+  // A partial order that is locked for Checker (already submitted, not rejected).
   // Its ORDER row is read-only; only the balance row below it takes new input.
   const isLockedPartial = (row) =>
     !isSystemAdminRole
@@ -494,6 +585,7 @@ export default function Batches() {
   // order). The balance row starts EMPTY, like a new row, and does not copy
   // the parent's saved Mtr.
   const meterFor = (row) => {
+    if (row.mtrPerQty > 0) return String(row.mtrPerQty);   // Blouse: Mtr per Qty comes from the order
     if (row.key in meterInputs) return meterInputs[row.key];
     if (!isSystemAdminRole && row.savedAllocated === 0) return "";
     if (isLockedPartial(row)) return "";
@@ -506,7 +598,7 @@ export default function Batches() {
   // it is never blanked out by an increment that has no Mtr of its own.
   const meterToSend = (row) => meterFor(row) || row.meters || "";
 
-  // System Admin only: cases of this line already sent to ERP, while a top-up
+  // Approver only: cases of this line already sent to ERP, while a top-up
   // is waiting for approval. Those are hidden so only the NEW balance shows.
   const sentCasesOf = (row) =>
     isSystemAdminRole && row.erpStatus !== "erp_so_created" && row.erpSentCases > 0 && row.savedAllocated > row.erpSentCases
@@ -519,14 +611,12 @@ export default function Batches() {
   // Saved total (from the server) + whatever is typed now (new qty × new Mtr).
   const rowMtrTotal = (row) => {
     const savedTotal = row.savedMtrTotal > 0 ? row.savedMtrTotal : row.savedAllocated * mtrNum(row.meters);
-    const typedExtra = isSystemAdminRole ? 0 : (Number(allocFor(row)) || 0) * mtrNum(meterFor(row));
+    const typedExtra = isSystemAdminRole ? 0
+      : row.isSplit ? (splitFor(row).a50 * row.mtr50 + splitFor(row).a100 * row.mtr100)
+        : (Number(allocFor(row)) || 0) * mtrNum(meterFor(row));
     const alreadySent = sentCasesOf(row) > 0 ? row.erpSentMtr : 0;
     return savedTotal + typedExtra - alreadySent;
   };
-
-  const cdFlagFor = (row) => cdFlagInputs[row.key] ?? row.cdFlag ?? "No";
-  const priceCodeFor = (row) =>
-    priceCodeInputs[row.key] ?? (row.priceListCode || DEFAULT_PRICE_CODE);
 
   const mostRecentOne = (list, dateField) => {
     if (list.length === 0) return [];
@@ -545,11 +635,15 @@ export default function Batches() {
     rows.forEach((r) => {
       const meterRaw = parseFloat(String(meterFor(r)).replace(/[^\d.]/g, ""));
       const meterMult = !isNaN(meterRaw) && meterRaw > 0 ? meterRaw : 0;
-      const delta = (totalAllocFor(r) - r.savedAllocated) * meterMult;
+      const delta = r.isSplit
+        ? (splitFor(r).a50 * r.mtr50 + splitFor(r).a100 * r.mtr100)
+        : (totalAllocFor(r) - r.savedAllocated) * meterMult;
       if (delta !== 0) map.set(r.productId, map.get(r.productId) - delta);
     });
+    // Available stock never shows below 0.
+    map.forEach((v, k) => { if (v < 0) map.set(k, 0); });
     return map;
-  }, [rows, allocInputs, meterInputs]);
+  }, [rows, allocInputs, meterInputs, splitInputs]);
 
   const setAlloc = (row, val) => {
     const liveAvailable = liveAvailableByProduct.get(row.productId) ?? row.poolAvailable;
@@ -611,7 +705,7 @@ export default function Batches() {
     setMeterInputs((s) => ({ ...s, [row.key]: raw }));
   };
 
-  // ---- Final Approval actions (System Admin) -----------------------------
+  // ---- Final Approval actions (Approver) -----------------------------
   const patchRowLocally = (allocationId, patch) => {
     setRows((prev) => prev.map((r) => (r.allocationId === allocationId ? { ...r, ...patch } : r)));
   };
@@ -643,7 +737,7 @@ export default function Batches() {
     }
   };
 
-  // ---- Row selection (System Admin only) ---------------------------------
+  // ---- Row selection (Approver only) ---------------------------------
   const showSelection = isSystemAdminRole;
 
   const toggleSelectAllRows = (visibleKeys, allCurrentlySelected) => {
@@ -803,7 +897,7 @@ export default function Batches() {
     return sorted;
   }, [filteredNoCat, activeCat, viewBy]);
   const allRowsSelected = visibleRows.length > 0 && visibleRows.every((r) => selectedRows.has(r.key));
-  const selectedEligibleForDecision = visibleRows.filter((r) => selectedRows.has(r.key) && r.status === "pending" && r.allocationId);
+  const selectedEligibleForDecision = rows.filter((r) => selectedRows.has(r.key) && r.status === "pending" && r.allocationId);
 
   // ---- Alerts ------------------------------------------------------------
   const partialAlerts = useMemo(() => {
@@ -925,7 +1019,7 @@ export default function Batches() {
   }, [visibleRows, liveAvailableByProduct]);
   const totalStockScope = Array.from(distinctProductsAvailable.values()).reduce((a, v) => a + v, 0);
 
-  // ---- System Admin's four headline stats ----------------------------
+  // ---- Approver's four headline stats ----------------------------
   const pendingFinalApprovalCount = useMemo(() => rows.filter((r) => r.status === "pending").length, [rows]);
   const approvedTodayCount = useMemo(
     () => rows.filter((r) => r.status === "approved" && (r.decidedAt || "").slice(0, 10) === todayStr()).length,
@@ -936,8 +1030,25 @@ export default function Batches() {
     () => rows.filter((r) => r.status === "approved" && r.erpStatus !== "erp_so_created").length,
     [rows]
   );
+  // Ticked + Approved rows (any category tab). If nothing is ticked, Transfer to
+  // ERP keeps sending every approved row, as before.
+  const selectedEligibleForErp = rows.filter(
+    (r) => selectedRows.has(r.key) && r.allocationId && r.status === "approved" && r.erpStatus !== "erp_so_created"
+  );
+  const erpTransferCount = selectedRows.size > 0 ? selectedEligibleForErp.length : erpTransferPendingCount;
 
-  // ---- Admin's four headline stats -----------------------------------
+
+  // Last-7-days versions of the two Approver cards (by Enquiry Date).
+  const pendingFinalApproval7Days = useMemo(
+    () => rows.filter((r) => inThisMonth(r.inquiryDate) && r.status === "pending").length,
+    [rows]
+  );
+  const erpTransferPending7Days = useMemo(
+    () => rows.filter((r) => inThisMonth(r.inquiryDate) && r.status === "approved" && r.erpStatus !== "erp_so_created").length,
+    [rows]
+  );
+
+  // ---- Checker's four headline stats -----------------------------------
   const todayInquiriesCount = rows.length;
   const pendingAllocationCount = useMemo(
     () => rows.filter((r) => totalAllocFor(r) < r.requested).length,
@@ -959,12 +1070,27 @@ export default function Batches() {
 
   const awaitingApprovalCount = pendingFinalApprovalCount;
 
+  // Last-7-days versions of the two Checker cards (by Enquiry Date).
+  const pendingAllocation7Days = useMemo(
+    () => rows.filter((r) => inThisMonth(r.inquiryDate) && totalAllocFor(r) < r.requested).length,
+    [rows, allocInputs]
+  );
+  const awaitingApproval7Days = useMemo(
+    () => rows.filter((r) => inThisMonth(r.inquiryDate) && r.status === "pending").length,
+    [rows]
+  );
+
   const goToSalesOrder = (view) => navigate(`/master/sales-order?view=${view}`);
 
   const activeCatLabel = activeCat === "all" ? null : CATEGORY_GROUPS.find((g) => g.id === activeCat)?.name;
   const showCatColumn = activeCat === "all";
-  const customerColCount = (isSystemAdminRole ? 19 : 17) + (showCatColumn ? 1 : 0);
-  const productColCount = (showSelection ? 1 : 0) + 1 + 1 + 4 + 1 + (showCatColumn ? 1 : 0) + 5 + 5 + (isSystemAdminRole ? 3 : 0);
+  // Available Cases is not used for Blouse (it is only for Dhoti / Shirting / Suiting).
+  // const showCasesColumn = true;                 // always shown (original behaviour)
+  // const showCasesColumn = false;                // hidden on every tab
+  const showCasesColumn = activeCat !== "blouse";  // hidden on Blouse only
+  // +1 for the "Available Cases" column (Checker customer view, and Product view for both roles).
+  const customerColCount = (isSystemAdminRole ? 19 : 19) + (showCatColumn ? 1 : 0) - (showCasesColumn ? 0 : 1);
+  const productColCount = (showSelection ? 1 : 0) + 1 + 1 + 4 + 1 + (showCatColumn ? 1 : 0) + 5 + 6 + 1 + (isSystemAdminRole ? 3 : 0) - (showCasesColumn ? 0 : 1);
   const customerFooterSpan = (showCatColumn ? 6 : 5) + 6;
   const productFooterSpan = (showCatColumn ? 6 : 5) + (showSelection ? 1 : 0) + 6;
 
@@ -981,9 +1107,11 @@ export default function Batches() {
       const productErrors = [];
       const submittedKeys = [];
       let anySubmitted = false;
+      const patches = new Map();   // row key -> values to show right away
 
       // Each product is an independent request, so send them all at once
       // instead of waiting for one product to finish before the next.
+
       const jobs = [];
       for (const [productId, productRows] of byProduct.entries()) {
         const toSubmit = productRows.filter(
@@ -998,13 +1126,25 @@ export default function Batches() {
               customerId: r.customerId,
               allocatedQty: totalAllocFor(r),
               meters: meterToSend(r),
-              cdFlag: cdFlagFor(r) === "Yes" ? 1 : 0,
-              priceListCode: priceCodeFor(r) || null,
+              ...(r.isSplit ? { alloc50: r.alloc50 + splitFor(r).a50, alloc100: r.alloc100 + splitFor(r).a100 } : {}),
             })),
           })
-            .then(() => {
+            .then((res) => {
               anySubmitted = true;
-              toSubmit.forEach((r) => submittedKeys.push(r.key));
+              const lineIds = Object.fromEntries((res.data?.lines || []).map((l) => [String(l.orderId), l.id]));
+              toSubmit.forEach((r) => {
+                submittedKeys.push(r.key);
+                patches.set(r.key, {
+                  allocationId: lineIds[String(r.orderId)] ?? r.allocationId ?? null,
+                  savedAllocated: totalAllocFor(r),
+                  savedMtrTotal: rowMtrTotal(r),
+                  meters: meterToSend(r),
+                  status: "pending",
+                  decidedAt: null,
+                  firstAllocatedAt: r.firstAllocatedAt || new Date().toISOString(),
+                  ...(r.isSplit ? { alloc50: r.alloc50 + splitFor(r).a50, alloc100: r.alloc100 + splitFor(r).a100 } : {}),
+                });
+              });
             })
             .catch((err) => {
               const productName = productRows[0]?.productName || `Product ${productId}`;
@@ -1013,27 +1153,29 @@ export default function Batches() {
             })
         );
       }
-      await Promise.all(jobs);
-
-      await Promise.all(
-        rows.filter((r) => r.allocationId && remarksFor(r) !== (r.remarks || ""))
-          .map((r) => API.patch(`/allocations/${r.allocationId}/decision`, { remarks: remarksFor(r) }).catch(() => { }))
-      );
+      const remarkJobs = rows
+        .filter((r) => r.allocationId && remarksFor(r) !== (r.remarks || ""))
+        .map((r) => API.patch(`/allocations/${r.allocationId}/decision`, { remarks: remarksFor(r) }).catch(() => { }));
+      await Promise.all([...jobs, ...remarkJobs]);
 
       if (anySubmitted) {
+        // Show the saved rows right now (fully allocated ones leave this list
+        // instantly); the background refresh below only confirms them.
+        if (patches.size > 0) {
+          setRows((prev) => prev.map((r) => (patches.has(r.key) ? { ...r, ...patches.get(r.key) } : r)));
+        }
         // Clear ONLY what was submitted — products that failed keep what the
         // user typed so they can fix and retry.
         const drop = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => !submittedKeys.includes(k)));
         setAllocInputs(drop);
         setMeterInputs(drop);
-        setCdFlagInputs(drop);
-        setPriceCodeInputs(drop);
+        setSplitInputs(drop);
         setRemarksInputs({});
         if (productErrors.length === 0) localStorage.removeItem(DRAFT_STORAGE_KEY);
         try { localStorage.setItem("premier_mr_dirty", Date.now().toString()); } catch { /* ignore */ }
         // Refresh in the background — the button is released as soon as the
         // save itself is done, not after the whole board has been reloaded.
-        loadBoard();
+        loadBoard(true);
         loadStockSummary();
       }
 
@@ -1055,25 +1197,41 @@ export default function Batches() {
   };
 
   const handleTransferToErp = async () => {
-    const readyForErp = rows.filter((r) => r.allocationId && r.status === "approved" && r.erpStatus !== "erp_so_created");
+    const readyForErp = selectedRows.size > 0
+      ? selectedEligibleForErp
+      : rows.filter((r) => r.allocationId && r.status === "approved" && r.erpStatus !== "erp_so_created");
     if (readyForErp.length === 0) return;
     setTransferringErp(true); setError(""); setOk("");
     try {
       const res = await API.post("/allocations/bulk-erp-transfer", { ids: readyForErp.map((r) => r.allocationId) });
       const data = res.data || {};
-      const succeeded = data.updated || data.succeeded?.length || 0;
+      const succeededIds = new Set((data.succeeded || []).map(Number));
+      const succeeded = data.updated || succeededIds.size || 0;
       const failed = data.failed || [];
+
+      // Update the rows on screen immediately; no need to wait for a board reload.
+      if (succeededIds.size > 0) {
+        const nowIso = new Date().toISOString();
+        setRows((prev) => prev.map((r) =>
+          succeededIds.has(Number(r.allocationId))
+            ? { ...r, erpStatus: "erp_so_created", erpTransferredAt: nowIso }
+            : r
+        ));
+      }
+      setSelectedRows(new Set());
+
       if (failed.length > 0 && succeeded === 0) {
-        // All failed — show error
         const msgs = failed.map((f) => f.message || "Transfer failed").filter((v, i, a) => a.indexOf(v) === i);
         setError(`ERP transfer failed for all ${failed.length} row(s): ${msgs.join("; ")}`);
       } else if (failed.length > 0) {
-        // Partial success
         setOk(`${succeeded} row(s) transferred to ERP. ${failed.length} row(s) failed — check Oracle connectivity.`);
       } else {
         setOk(`${succeeded || readyForErp.length} row(s) transferred to ERP.`);
       }
-      await loadBoard();
+
+      // Background refresh: do NOT await it.
+      loadBoard(true);
+      loadStockSummary();
     } catch (err) {
       setError(err.response?.data?.message || "Failed to transfer to ERP.");
     } finally {
@@ -1091,11 +1249,11 @@ export default function Batches() {
     handleSaveAll();
   };
 
-  const handleReset = () => { setAllocInputs({}); setRemarksInputs({}); setMeterInputs({}); setCdFlagInputs({}); setPriceCodeInputs({}); };
+  const handleReset = () => { setAllocInputs({}); setRemarksInputs({}); setMeterInputs({}); setSplitInputs({}); };
 
   const handleSaveDraft = () => {
     try {
-      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({ allocInputs, remarksInputs, meterInputs, cdFlagInputs, priceCodeInputs }));
+      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({ allocInputs, remarksInputs, meterInputs }));
       setOk("Draft saved on this device.");
     } catch {
       setError("Could not save draft (browser storage unavailable).");
@@ -1173,13 +1331,21 @@ export default function Batches() {
 
   const statCardsSys = (
     <>
-      <StatCardV2 icon={Hourglass} label="Pending Final Approval" value={pendingFinalApprovalCount} accent="#D69426"
+      <SplitStatCard icon={Hourglass} label="Pending Final Approval" accent="#D69426"
+        parts={[
+          { label: "Today", value: pendingFinalApprovalCount },
+          { label: monthLabel, value: pendingFinalApproval7Days },
+        ]}
         onViewDetails={() => goToSalesOrder("pending_final_approval")} />
       <StatCardV2 icon={ClipboardList} label="Approved Orders Today" value={approvedTodayCount} accent="#2E6B9E"
         onViewDetails={() => goToSalesOrder("approved_today")} />
       <StatCardV2 icon={PackageCheck} label="Total Order Value" value={`₹${totalOrderValue.toLocaleString()}`} accent="#2E7A72"
         onViewDetails={() => goToSalesOrder("total_order_value")} />
-      <StatCardV2 icon={Truck} label="ERP Transfer Pending" value={erpTransferPendingCount} accent="#B23A3A"
+      <SplitStatCard icon={Truck} label="ERP Transfer Pending" accent="#B23A3A"
+        parts={[
+          { label: "Today", value: erpTransferPendingCount },
+          { label: monthLabel, value: erpTransferPending7Days },
+        ]}
         onViewDetails={() => goToSalesOrder("erp_transfer_pending")} />
     </>
   );
@@ -1188,7 +1354,12 @@ export default function Batches() {
     r, sNo,
     available: liveAvailableByProduct.get(r.productId) ?? r.poolAvailable,
     showCatColumn,
+    showCasesColumn,
     canManage,
+    splitValue: splitFor(r),
+    onSplit: (bucket, v) => setSplit(r, bucket, v),
+    onAutoSplit: () => autoAllocateSplit(r),
+    totalMtrValue: rowMtrTotal(r),
     inputValue: allocFor(r),
     allocated: totalAllocFor(r),
     shownQty: shownAllocFor(r),
@@ -1196,11 +1367,6 @@ export default function Batches() {
     onAutoAllocate: () => autoAllocateRow(r),
     meterValue: meterFor(r),
     onMeterChange: (v) => setMeter(r, v),
-    cdFlagValue: cdFlagFor(r),
-    onCdFlagChange: (v) => setCdFlagInputs((s) => ({ ...s, [r.key]: v })),
-    priceCodeValue: priceCodeFor(r),
-    onPriceCodeChange: (v) => setPriceCodeInputs((s) => ({ ...s, [r.key]: v })),
-    priceCodeOptions: Array.from(new Set([DEFAULT_PRICE_CODE, ...priceCodeOptions])),
     statusTag: isSystemAdminRole ? approvalStatus(r) : stockStatus(r, liveAvailableByProduct.get(r.productId) ?? r.poolAvailable, totalAllocFor(r)),
     isSystemAdminRole,
     busy: busyDecision.has(r.allocationId),
@@ -1233,11 +1399,19 @@ export default function Batches() {
             <>
               <StatCardV2 icon={ClipboardList} label="Today's Inquiries" value={todayInquiriesCount} accent="#2E6B9E"
                 onViewDetails={() => goToSalesOrder("today_inquiries")} />
-              <StatCardV2 icon={Hourglass} label="Pending Allocation" value={pendingAllocationCount} accent="#D69426"
+              <SplitStatCard icon={Hourglass} label="Pending Allocation" accent="#D69426"
+                parts={[
+                  { label: "Today", value: pendingAllocationCount },
+                  { label: monthLabel, value: pendingAllocation7Days },
+                ]}
                 onViewDetails={() => goToSalesOrder("pending_allocation")} />
               <StatCardV2 icon={PackageCheck} label="Available Stock" value={`${totalAvailableStockAll.toLocaleString()} Mtr`} accent="#2E7A72"
                 onViewDetails={() => navigate("/master/available-stock")} />
-              <StatCardV2 icon={Hourglass} label="Awaiting Approval" value={awaitingApprovalCount} accent="#B23A3A"
+              <SplitStatCard icon={Hourglass} label="Awaiting Approval" accent="#B23A3A"
+                parts={[
+                  { label: "Today", value: awaitingApprovalCount },
+                  { label: monthLabel, value: awaitingApproval7Days },
+                ]}
                 onViewDetails={() => goToSalesOrder("awaiting_approval")} />
             </>
           )}
@@ -1379,7 +1553,7 @@ export default function Batches() {
             ] : [
               {
                 icon: FileText, color: "#5B4B8C",
-                title: `${adminRemarksAlerts.length} order${adminRemarksAlerts.length === 1 ? "" : "s"} — System Admin left remarks`,
+                title: `${adminRemarksAlerts.length} order${adminRemarksAlerts.length === 1 ? "" : "s"} — Approver left remarks`,
                 items: mostRecentOne(adminRemarksAlerts, null),
                 renderItem: (r) => (
                   <>
@@ -1440,8 +1614,9 @@ export default function Batches() {
                     {showCatColumn && <col style={{ width: 110 }} />}
                     <col style={{ width: 110 }} />
                     <col style={{ width: 120 }} />
+                    {showCasesColumn && <col style={{ width: 130 }} />}
                     <col style={{ width: 150 }} />
-                    <col style={{ width: 100 }} />
+                    <col style={{ width: isSystemAdminRole ? 130 : 150 }} />
                     <col style={{ width: 130 }} />
                     {isSystemAdminRole && <col style={{ width: 170 }} />}
                     {isSystemAdminRole && <col style={{ width: 150 }} />}
@@ -1455,7 +1630,7 @@ export default function Batches() {
                         </th>
                       )}
                       <th style={{ textAlign: "center" }}>S.No</th>
-                      <th style={{ textAlign: "center" }}>Sort No</th>
+                      <th style={{ textAlign: "center" }}>Short No</th>
                       <th style={{ textAlign: "center" }}>Enquiry Date</th>
                       <th style={{ textAlign: "center" }}>Shade</th>
                       <th style={{ textAlign: "center" }}>Product Code</th>
@@ -1468,9 +1643,19 @@ export default function Batches() {
                       <th style={{ textAlign: "center" }}>UOM</th>
                       {showCatColumn && <th style={{ textAlign: "center" }}>Category</th>}
                       <th style={{ textAlign: "center" }}>Requested Qty</th>
-                      <th style={{ textAlign: "center" }}>Available Stock</th>
-                      <th style={{ textAlign: "center" }}>{isSystemAdminRole ? "Confirmed Qty" : "Allocated Qty"}</th>
-                      <th style={{ textAlign: "center" }}>Allocated Mtr</th>
+                      <th style={{ textAlign: "center" }}>Available Stock in Mtr</th>
+                      {showCasesColumn && <th style={{ textAlign: "center" }}>Available Cases</th>}
+                      {isSystemAdminRole ? (
+                        <>
+                          <th style={{ textAlign: "center" }}>Confirmed Qty</th>
+                          <th style={{ textAlign: "center" }}>Total Mtr</th>
+                        </>
+                      ) : (
+                        <>
+                          <th style={{ textAlign: "center" }}>Allocated Qty</th>
+                          <th style={{ textAlign: "center" }}>Total Mtr</th>
+                        </>
+                      )}
                       <th style={{ textAlign: "center" }}>Allocation Status</th>
                       {isSystemAdminRole && <th style={{ textAlign: "center" }}>Remarks</th>}
                       {isSystemAdminRole && <th style={{ textAlign: "center" }}>ERP SO Status</th>}
@@ -1510,20 +1695,29 @@ export default function Batches() {
                                 {truncateWords(g.productName)}
                               </HoverCard>
                             </td>
-                            <td className="mr-text-xs text-slate mr-text-center mr-whitespace-nowrap">{dummyTax(g.productId)}</td>
-                            <td className="mr-text-xs text-slate mr-text-center mr-whitespace-nowrap">{dummyPayment(g.productId)}</td>
                             <td className="text-slate mr-text-center">—</td>
                             <td className="text-slate mr-text-center">—</td>
-                            <td className="mr-text-xs text-slate mr-text-center mr-whitespace-nowrap">{dummyDeliveryPoint(g.productId)}</td>
+                            <td className="text-slate mr-text-center">—</td>
+                            <td className="text-slate mr-text-center">—</td>
+                            <td className="text-slate mr-text-center">—</td>
                             <td className="mr-text-xs text-slate mr-text-center">{g.uom ? uomLabel(g.uom) : "—"}</td>
                             {showCatColumn && (
                               <td className="mr-whitespace-nowrap mr-text-center"><span className="tag mr-font-semibold" style={{ background: g.group.tagBg, color: g.group.tagText, whiteSpace: "nowrap" }}>{g.group.name}</span></td>
                             )}
                             <td className="mr-font-semibold mr-text-center mr-tabular-nums">{g.requestedSum}</td>
                             <td className="mr-text-center mr-tabular-nums" style={{ color: stockColor(g.requestedSum, g.poolAvailable, g.allocatedSum) }}>{g.poolAvailable}</td>
-                            <td className="mr-text-center mr-tabular-nums">{g.allocatedSum}</td>
-                            {/* Total Mtr for this product = Σ (Allocated Qty × Mtr) of its orders */}
-                            <td className="mr-text-center mr-text-xs mr-font-semibold mr-tabular-nums text-slate">{fmtMtr(g.mtrSum)}</td>
+                            {showCasesColumn && <td className="text-slate mr-text-center">—</td>}
+                            {isSystemAdminRole ? (
+                              <>
+                                <td className="mr-text-center mr-tabular-nums">{g.allocatedSum}</td>
+                                <td className="mr-text-center mr-text-xs mr-font-semibold mr-tabular-nums text-slate">{fmtMtr(g.mtrSum)}</td>
+                              </>
+                            ) : (
+                              <>
+                                <td className="mr-text-center mr-tabular-nums">{g.allocatedSum}</td>
+                                <td className="mr-text-center mr-text-xs mr-font-semibold mr-tabular-nums text-slate">{fmtMtr(g.mtrSum)}</td>
+                              </>
+                            )}
                             <td className="mr-text-center">
                               <span className={`tag ${groupStatusTag.cls}`}>{groupStatusTag.label}</span>
                             </td>
@@ -1579,9 +1773,19 @@ export default function Batches() {
                               <td>UOM</td>
                               {showCatColumn && <td>Category</td>}
                               <td className="mr-text-center">Requested Qty</td>
-                              <td className="mr-text-center">Available Stock</td>
-                              <td className="mr-text-center">Allocated Quantity</td>
-                              <td className="mr-text-center">Allocated Mtr</td>
+                              <td className="mr-text-center">Available Stock in Mtr</td>
+                              {showCasesColumn && <td className="mr-text-center">Available Cases</td>}
+                              {isSystemAdminRole ? (
+                                <>
+                                  <td className="mr-text-center">Allocated Quantity</td>
+                                  <td className="mr-text-center">Total Mtr</td>
+                                </>
+                              ) : (
+                                <>
+                                  <td className="mr-text-center">Allocated Quantity</td>
+                                  <td className="mr-text-center">Total Mtr</td>
+                                </>
+                              )}
                               <td>Allocation Status</td>
                               {isSystemAdminRole && <td>Remarks</td>}
                               {isSystemAdminRole && <td>ERP SO Status</td>}
@@ -1605,9 +1809,18 @@ export default function Batches() {
                         <td className="mr-text-center mr-font-semibold">Total</td>
                         <td className="mr-text-center mr-tabular-nums">{totals.requested}</td>
                         <td></td>
-                        <td className="mr-text-center mr-tabular-nums">{totals.allocated}</td>
-                        {/* Grand total Mtr across every product shown */}
-                        <td className="mr-text-center mr-tabular-nums mr-font-semibold">{fmtMtr(totals.mtr)}</td>
+                        {showCasesColumn && <td></td>}
+                        {isSystemAdminRole ? (
+                          <>
+                            <td className="mr-text-center mr-tabular-nums">{totals.allocated}</td>
+                            <td className="mr-text-center mr-tabular-nums mr-font-semibold">{fmtMtr(totals.mtr)}</td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="mr-text-center mr-tabular-nums">{totals.allocated}</td>
+                            <td className="mr-text-center mr-tabular-nums mr-font-semibold">{fmtMtr(totals.mtr)}</td>
+                          </>
+                        )}
                         <td></td>
                         {isSystemAdminRole && <><td></td><td></td><td></td></>}
                       </tr>
@@ -1643,9 +1856,19 @@ export default function Batches() {
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Delivery Point</th>
                       <th style={{ textAlign: "center" }}>UOM</th>
                       <th style={{ textAlign: "center" }}>Requested Qty</th>
-                      {!isSystemAdminRole && <th style={{ textAlign: "center" }}>Available Stock</th>}
-                      <th style={{ textAlign: "center" }}>{isSystemAdminRole ? "Confirmed Qty" : "Allocated Qty"}</th>
-                      <th style={{ textAlign: "center" }}>Allocated Mtr</th>
+                      {!isSystemAdminRole && <th style={{ textAlign: "center" }}>Available Stock in Mtr</th>}
+                      {!isSystemAdminRole && showCasesColumn && <th style={{ textAlign: "center" }}>Available Cases</th>}
+                      {isSystemAdminRole ? (
+                        <>
+                          <th style={{ textAlign: "center" }}>Confirmed Qty</th>
+                          <th style={{ textAlign: "center" }}>Total Mtr</th>
+                        </>
+                      ) : (
+                        <>
+                          <th style={{ textAlign: "center" }}>Allocated Qty</th>
+                          <th style={{ textAlign: "center" }}>Total Mtr</th>
+                        </>
+                      )}
                       <th style={{ textAlign: "center" }}>Allocation Status</th>
                       {isSystemAdminRole && <th style={{ textAlign: "center" }}>Remarks</th>}
                       {isSystemAdminRole && <th style={{ textAlign: "center" }}>ERP SO Status</th>}
@@ -1667,9 +1890,18 @@ export default function Batches() {
                         <td className="mr-text-center mr-font-semibold">Total</td>
                         <td className="mr-text-center mr-tabular-nums">{totals.requested}</td>
                         {!isSystemAdminRole && <td></td>}
-                        <td className="mr-text-center mr-tabular-nums">{totals.allocated}</td>
-                        {/* Grand total Mtr across every row shown */}
-                        <td className="mr-text-center mr-tabular-nums mr-font-semibold">{fmtMtr(totals.mtr)}</td>
+                        {!isSystemAdminRole && showCasesColumn && <td></td>}
+                        {isSystemAdminRole ? (
+                          <>
+                            <td className="mr-text-center mr-tabular-nums">{totals.allocated}</td>
+                            <td className="mr-text-center mr-tabular-nums mr-font-semibold">{fmtMtr(totals.mtr)}</td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="mr-text-center mr-tabular-nums">{totals.allocated}</td>
+                            <td className="mr-text-center mr-tabular-nums mr-font-semibold">{fmtMtr(totals.mtr)}</td>
+                          </>
+                        )}
                         <td></td>
                         {isSystemAdminRole && <><td></td><td></td><td></td></>}
                       </tr>
@@ -1690,7 +1922,7 @@ export default function Batches() {
                     ? `Approve ${selectedEligibleForDecision.length} selected order(s)?`
                     : isSystemAdminRole
                       ? undefined
-                      : "Submit the allocated orders to System Admin for approval?"}
+                      : "Submit the allocated orders to Approver for approval?"}
                   data-confirm-title="Approval"
                 >
                   <Send size={20} />{" "}
@@ -1704,10 +1936,12 @@ export default function Batches() {
                 {isSystemAdminRole && (
                   <button
                     onClick={handleTransferToErp}
-                    data-confirm={`Transfer ${erpTransferPendingCount} approved order(s) to ERP?`}
+                    data-confirm={selectedRows.size > 0
+                      ? `Transfer ${selectedEligibleForErp.length} selected order(s) to ERP?`
+                      : `Transfer ${erpTransferPendingCount} approved order(s) to ERP?`}
                     data-confirm-title="Transfer to ERP"
-                    disabled={transferringErp || erpTransferPendingCount === 0}
-                    title={erpTransferPendingCount === 0 ? "No Approved rows waiting for ERP transfer" : `Transfer ${erpTransferPendingCount} Approved row(s) to ERP`}
+                    disabled={transferringErp || erpTransferCount === 0}
+                    title={erpTransferCount === 0 ? "No Approved rows waiting for ERP transfer" : `Transfer ${erpTransferCount} Approved row(s) to ERP`}
                     className="btn btn-sm btn-erp"
                   >
                     <Truck size={20} /> {transferringErp ? "Transferring…" : "Transfer to ERP"}
@@ -1725,7 +1959,7 @@ export default function Batches() {
               { label: "Total Requested Qty", value: `${totals.requested} Pcs` },
               { label: "Total Allocated Qty", value: `${totals.allocated} Pcs` },
               { label: "Total Allocated Mtr", value: fmtMtr(totals.mtr), color: "#2E6B9E" },
-              { label: "Balance Stock", value: `${totalStockScope.toLocaleString()} Pcs` },
+              // { label: "Balance Stock", value: `${totalStockScope.toLocaleString()} Pcs` },
               { label: "Pending Final Approval", value: `${pendingFinalApprovalCount} Line(s)`, color: "#D69426" },
             ]}
           />
@@ -1831,13 +2065,12 @@ function HoverCard({ code, name, children }) {
 
 // ── Shared allocation table row ─────────────────────────────────────────
 function AllocationRow({
-  r, sNo, available, showCatColumn, showProductCols, canManage, inputValue, allocated, shownQty, onAlloc, onAutoAllocate, statusTag,
+  r, sNo, available, showCatColumn, showCasesColumn, showProductCols, canManage, inputValue, allocated, shownQty, onAlloc, onAutoAllocate, statusTag,
   isSystemAdminRole, busy, onApprove, onReject, remarksValue, onRemarksChange, onRemarksBlur,
   meterValue, onMeterChange,
-  cdFlagValue, onCdFlagChange,
-  priceCodeValue, onPriceCodeChange, priceCodeOptions,
   showSelection, selected, onToggleSelect,
   partialOpen, onTogglePartial, colSpan,
+  splitValue, onSplit, onAutoSplit, totalMtrValue,
 }) {
   const requestedCap = isSystemAdminRole
     ? r.requested
@@ -1846,8 +2079,8 @@ function AllocationRow({
   const maxAlloc = Math.min(requestedCap, Math.floor((available + inputValue * meterMult) / meterMult));
   const canDecide = isSystemAdminRole && r.allocationId && r.status === "pending";
   const isFullyAllocated = r.requested > 0 && r.savedAllocated >= r.requested;
-  // Locks once Admin has submitted a real saved number; unlocks only if
-  // System Admin rejects it.
+  // Locks once Checker has submitted a real saved number; unlocks only if
+  // Approver rejects it.
   const isLocked = !isSystemAdminRole
     && !!r.allocationId
     && r.savedAllocated > 0
@@ -1866,14 +2099,21 @@ function AllocationRow({
   // rem = true renders the "remaining balance" row; false renders the order row.
   // Only the order (parent) row is orange; the balance row is white.
   const renderRow = (rem) => {
-    // CD Flag / Price:
-    //  - parent row: editable until it is submitted, read-only (saved values) after
-    //  - balance row: editable (new increment's CD Flag / Price)
-    //  - System Admin: always read-only
-    const cdPriceEditable = canManage && !isSystemAdminRole && (rem ? isLocked : !isLocked);
-    const showSaved = !rem && isLocked;
-    const cdShown = showSaved ? (r.cdFlag || "No") : cdFlagValue;
-    const priceShown = showSaved ? (r.priceListCode || DEFAULT_PRICE_CODE) : priceCodeValue;
+    // Tax / CD Flag / Price / Delivery Point are chosen by the END USER when the
+    // order is placed — Checker and Approver only VIEW them (no dropdowns).
+    const cdShown = r.cdFlag || "No";
+    const priceShown = r.priceListCode || "";
+    const taxShown = r.taxTemplate || "";
+    const bal50 = Math.max(0, r.qty50 - r.alloc50);
+    const bal100 = Math.max(0, r.qty100 - r.alloc100);
+    const reqMtr = r.isSplit
+      ? (rem ? bal50 * r.mtr50 + bal100 * r.mtr100 : (r.requestedMtr ?? (r.qty50 * r.mtr50 + r.qty100 * r.mtr100)))
+      : (r.mtrPerQty > 0 ? (rem ? remaining : r.requested) * r.mtrPerQty : null);
+    const typedMtr = r.isSplit
+      ? splitValue.a50 * r.mtr50 + splitValue.a100 * r.mtr100
+      : (Number(inputValue) || 0) * (r.mtrPerQty || 0);
+    const maxA50 = Math.min(bal50, r.avail50 ?? Infinity);
+    const maxA100 = Math.min(bal100, r.avail100 ?? Infinity);
 
     return (
       <tr className={rem ? "mr-balance-row" : (partial ? "mr-partial-parent" : undefined)}>
@@ -1932,103 +2172,142 @@ function AllocationRow({
             <td></td>
           </>
         )}
-        <td className="mr-text-xs text-slate mr-text-center mr-whitespace-nowrap">{dummyTax(r.key)}</td>
-        <td className="mr-text-xs text-slate mr-text-center mr-whitespace-nowrap">{dummyPayment(r.key)}</td>
         <td className="mr-text-center mr-whitespace-nowrap">
-          {!cdPriceEditable ? (
-            <span className="mr-text-xs" style={{ color: cdShown === "Yes" ? "#1C7A4B" : "#6B7785", fontWeight: 600 }}>{cdShown}</span>
-          ) : (
-            <select
-              className="field"
-              value={cdFlagValue}
-              onChange={(e) => onCdFlagChange(e.target.value)}
-              style={{ width: 70, padding: "4px 6px", fontSize: 12, textAlign: "center", fontWeight: 600, color: cdFlagValue === "Yes" ? "#1C7A4B" : "#6B7785" }}
-            >
-              <option value="No">No</option>
-              <option value="Yes">Yes</option>
-            </select>
-          )}
+          <span className="mr-text-xs text-slate" title={taxRemark(taxShown)}>{taxShown || "—"}</span>
         </td>
         <td className="mr-text-center mr-whitespace-nowrap">
-          {!cdPriceEditable ? (
-            <span className="mr-text-xs text-slate">{priceShown || "—"}</span>
-          ) : (
-            <select
-              className="field"
-              value={priceCodeValue}
-              onChange={(e) => onPriceCodeChange(e.target.value)}
-              style={{ width: 92, padding: "4px 6px", fontSize: 12, textAlign: "center" }}
-            >
-              <option value="">—</option>
-              {priceCodeOptions.map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
-          )}
+          <span className="mr-text-xs text-slate" title={paymentRemark(r.paymentMethod)}>{r.paymentMethod || "—"}</span>
         </td>
-        {/* Delivery Point: "<number> <name>" from Oracle (dummy only if Oracle has none) */}
-        <td className="mr-text-xs text-slate mr-text-center mr-whitespace-nowrap">{r.deliveryPoint || dummyDeliveryPoint(r.key)}</td>
+        <td className="mr-text-center mr-whitespace-nowrap">
+          <span className="mr-text-xs" style={{ color: cdShown === "Yes" ? "#1C7A4B" : "#6B7785", fontWeight: 600 }}>{cdShown}</span>
+        </td>
+        <td className="mr-text-center mr-whitespace-nowrap">
+          <span className="mr-text-xs text-slate">{priceShown || "—"}</span>
+        </td>
+        {/* Delivery Point: the address (Oracle ADDRESSLINE2) the end user picked; "-" if none */}
+        <td className="mr-text-xs text-slate mr-text-center" style={{ minWidth: 180, maxWidth: 240, whiteSpace: "normal" }} title={r.deliveryPoint || ""}>{r.deliveryPoint || "-"}</td>
         <td className="mr-text-xs text-slate mr-text-center">{r.uom ? uomLabel(r.uom) : "—"}</td>
         {!showProductCols && showCatColumn && (
           <td className="mr-whitespace-nowrap mr-text-center"><span className="tag mr-font-semibold" style={{ background: r.group.tagBg, color: r.group.tagText, whiteSpace: "nowrap" }}>{r.group.name}</span></td>
         )}
-        <td className="mr-font-semibold mr-text-center mr-tabular-nums" style={rem ? { color: "#8A5A0E" } : undefined}>{rem ? remaining : r.requested}</td>
+        <td className="mr-font-semibold mr-text-center mr-tabular-nums" style={rem ? { color: "#8A5A0E" } : undefined}>
+          {rem ? remaining : r.requested}
+          {r.isSplit && (
+            <div className="mr-text-xs" style={{ fontWeight: 700, marginTop: 3, lineHeight: 1.35, color: SPLIT_COLOR }}>
+              <div>50 Pcs: {rem ? bal50 : r.qty50}</div>
+              <div>100 Pcs: {rem ? bal100 : r.qty100}</div>
+            </div>
+          )}
+          {reqMtr != null && reqMtr > 0 && (
+            <div className="mr-text-xs" style={{ fontWeight: 700, marginTop: 3, color: REQ_MTR_COLOR }}>Req. Mtr: {fmtMtr(reqMtr)}</div>
+          )}
+        </td>
         {(!showProductCols || !isSystemAdminRole) && (
           <td className="mr-text-center mr-tabular-nums" style={{ color: stockColor(r.requested, available, allocated) }}>
             {available}
           </td>
         )}
-        {/* Allocated Qty — in the balance row Admin allocates the REMAINING qty
-            here (the box is an increment on top of what's already saved). */}
-        {rem && isSystemAdminRole ? <td className="mr-text-center text-slate">—</td> : (
-          <td className="mr-text-center">
-            {!rem && (isLocked || isSystemAdminRole) ? (
-              <span className="mr-font-semibold mr-tabular-nums" style={{ color: isFullyAllocated ? "#1C7A4B" : undefined }}>
-                {shownQty ?? allocated}
-              </span>
-            ) : (
-              <div className="mr-flex mr-items-center mr-justify-center mr-gap-1">
+        {showCasesColumn && (!showProductCols || !isSystemAdminRole) && (
+          <td className="mr-text-center mr-tabular-nums" style={{ fontSize: 12.5 }}>
+            {r.isSplit ? (
+              <>
+                <div>50 Pcs: {r.avail50 != null ? Math.max(0, r.avail50 - splitValue.a50) : "—"}</div>
+                <div>100 Pcs: {r.avail100 != null ? Math.max(0, r.avail100 - splitValue.a100) : "—"}</div>
+              </>
+            ) : "—"}
+          </td>
+        )}
+        {/* Allocated Qty + Total Mtr.
+            Approver: Qty first, then Mtr.  Checker: Mtr per Qty first, then Qty. */}
+        {(() => {
+          // Dhoti / Shirting / Suiting: two quantities (50 Pcs / 100 Pcs), allocated separately.
+          const readOnlySplit = !rem && (isLocked || isSystemAdminRole);
+          const splitQtyCell = (
+            <td key="qty" className="mr-text-center">
+              {readOnlySplit ? (
+                <>
+                  <span className="mr-font-semibold mr-tabular-nums" style={{ color: isFullyAllocated ? "#1C7A4B" : undefined }}>{shownQty ?? allocated}</span>
+                  <div className="mr-text-xs" style={{ marginTop: 3, lineHeight: 1.35 }}>
+                    <div>50 Pcs: {r.alloc50}</div>
+                    <div>100 Pcs: {r.alloc100}</div>
+                  </div>
+                </>
+              ) : (
+                <div className="mr-flex mr-items-end mr-justify-center mr-gap-1">
+                  {[["a50", "50 Pcs", maxA50], ["a100", "100 Pcs", maxA100]].map(([b, label, mx]) => (
+                    <div key={b} style={{ textAlign: "center" }}>
+                      <div className="mr-text-xs text-slate" style={{ marginBottom: 2 }}>{label}</div>
+                      <input
+                        type="number" min={0} max={Number.isFinite(mx) ? mx : undefined}
+                        value={splitValue[b] === 0 ? "" : splitValue[b]} placeholder="0"
+                        disabled={!canManage}
+                        onChange={(e) => onSplit(b, e.target.value)}
+                        className="field mr-text-right" style={{ width: 58, padding: "4px 6px" }}
+                      />
+                    </div>
+                  ))}
+                  {canManage && (
+                    <button title="Allocate max" onClick={onAutoSplit} className="btn btn-ghost btn-sm" style={{ padding: 4, marginBottom: 2 }}>
+                      <Zap size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
+            </td>
+          );
+          const qtyCell = rem && isSystemAdminRole ? <td key="qty" className="mr-text-center text-slate">—</td> : r.isSplit ? splitQtyCell : (
+            <td key="qty" className="mr-text-center">
+              {!rem && (isLocked || isSystemAdminRole) ? (
+                <span className="mr-font-semibold mr-tabular-nums" style={{ color: isFullyAllocated ? "#1C7A4B" : undefined }}>
+                  {shownQty ?? allocated}
+                </span>
+              ) : (
+                <div className="mr-flex mr-items-center mr-justify-center mr-gap-1">
+                  <input
+                    type="number" min={0} max={maxAlloc}
+                    value={inputValue === 0 ? "" : inputValue}
+                    placeholder="0"
+                    disabled={!canManage}
+                    onChange={(e) => onAlloc(e.target.value)}
+                    className="field mr-text-right" style={{ width: 64, padding: "4px 6px" }}
+                  />
+                  {canManage && (
+                    <button title={`Allocate max (${maxAlloc})`} onClick={onAutoAllocate} className="btn btn-ghost btn-sm" style={{ padding: 4 }}>
+                      <Zap size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
+            </td>);
+          const autoMtr = r.isSplit || r.mtrPerQty > 0;
+          const mtrCell = rem && isSystemAdminRole ? <td key="mtr" className="mr-text-center text-slate">—</td> : autoMtr ? (
+            <td key="mtr" className="mr-text-center">
+              <span className="mr-text-xs mr-font-semibold mr-tabular-nums text-slate">{fmtMtr(rem ? typedMtr : totalMtrValue)}</span>
+            </td>
+          ) : (
+            <td key="mtr" className="mr-text-center">
+              {!rem && (isSystemAdminRole || meterLocked) ? (
+                <span className="mr-text-xs text-slate">{(isSystemAdminRole ? meterValue : r.meters) || "—"}</span>
+              ) : (
                 <input
-                  type="number" min={0} max={maxAlloc}
-                  value={inputValue === 0 ? "" : inputValue}
-                  placeholder="0"
+                  type="text"
+                  placeholder="e.g. 5M"
                   disabled={!canManage}
-                  onChange={(e) => onAlloc(e.target.value)}
-                  className="field mr-text-right" style={{ width: 64, padding: "4px 6px" }}
+                  value={meterValue}
+                  onFocus={(e) => {
+                    if (!qtyEntered) {
+                      e.target.blur();
+                      window.alert("Enter the Allocated Qty first, then the Allocated Mtr.");
+                    }
+                  }}
+                  onChange={(e) => { if (qtyEntered) onMeterChange(e.target.value); }}
+                  className="field mr-text-center"
+                  style={{ width: 76, padding: "4px 6px", textAlign: "center", opacity: qtyEntered ? 1 : 0.6 }}
                 />
-                {canManage && (
-                  <button title={`Allocate max (${maxAlloc})`} onClick={onAutoAllocate} className="btn btn-ghost btn-sm" style={{ padding: 4 }}>
-                    <Zap size={12} />
-                  </button>
-                )}
-              </div>
-            )}
-          </td>)}
-
-        {/* Allocated Mtr — the order row shows its own saved Mtr; the balance
-            row is a fresh, empty box (like a new row), not a copy of the parent's.
-            The box only accepts input once an Allocated Qty has been entered.
-            Typed values are capped in Batches (setMeter) so stock never goes below 0. */}
-        {rem && isSystemAdminRole ? <td className="mr-text-center text-slate">—</td> : (
-          <td className="mr-text-center">
-            {!rem && (isSystemAdminRole || meterLocked) ? (
-              <span className="mr-text-xs text-slate">{(isSystemAdminRole ? meterValue : r.meters) || "—"}</span>
-            ) : (
-              <input
-                type="text"
-                placeholder="e.g. 5M"
-                disabled={!canManage}
-                value={meterValue}
-                onFocus={(e) => {
-                  if (!qtyEntered) {
-                    e.target.blur();
-                    window.alert("Enter the Allocated Qty first, then the Allocated Mtr.");
-                  }
-                }}
-                onChange={(e) => { if (qtyEntered) onMeterChange(e.target.value); }}
-                className="field mr-text-center"
-                style={{ width: 76, padding: "4px 6px", textAlign: "center", opacity: qtyEntered ? 1 : 0.6 }}
-              />
-            )}
-          </td>)}
+              )}
+            </td>);
+          return [qtyCell, mtrCell];
+        })()}
 
         <td className="mr-text-center">
           {rem
@@ -2080,7 +2359,7 @@ function AllocationRow({
               </button>
               <button
                 onClick={onReject}
-                data-confirm="Reject this order? It goes back to Admin."
+                data-confirm="Reject this order? It goes back to Checker."
                 data-confirm-title="Reject Order"
                 disabled={!canDecide || busy}
                 title={canDecide ? "Reject" : "Only a Pending row can be actioned"}
@@ -2160,6 +2439,47 @@ function StatCardV2({ icon: Icon, label, value, accent, onViewDetails }) {
         <div className="mr-flex-col mr-min-w-0">
           <div className="stat-v2-label">{label}</div>
           <div className="stat-v2-value" style={{ color: accent }}>{value}</div>
+        </div>
+      </div>
+      {onViewDetails && (
+        <button onClick={onViewDetails} className="stat-v2-link" style={{ background: "none", border: "none", cursor: "pointer", color: accent, padding: 0 }}>
+          View Details <ArrowUpRight size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Stat card split into side-by-side portions (e.g. Today | Last 7 Days).
+// Compact layout: same height as StatCardV2 (icon on the left, label on top,
+// both portions on one line underneath).
+function SplitStatCard({ icon: Icon, label, accent, parts, onViewDetails }) {
+  return (
+    <div className="stat-v2" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+      <div className="mr-flex mr-items-center mr-gap-3">
+        <div className="stat-v2-icon" style={{ background: `${accent}1E` }}>
+          <Icon size={19} color={accent} />
+        </div>
+        <div className="mr-flex-col mr-min-w-0" style={{ flex: 1 }}>
+          <div className="stat-v2-label">{label}</div>
+          <div style={{ display: "flex", alignItems: "center" }}>
+            {parts.map((p, i) => (
+              <div
+                key={p.label}
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "baseline",
+                  gap: 6,
+                  padding: i > 0 ? "0 0 0 10px" : "0 10px 0 0",
+                  borderLeft: i > 0 ? `1px solid ${accent}55` : "none",
+                }}
+              >
+                <span className="stat-v2-label" style={{ fontSize: 10.5, whiteSpace: "nowrap" }}>{p.label}</span>
+                <span className="stat-v2-value" style={{ color: accent }}>{p.value}</span>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
       {onViewDetails && (

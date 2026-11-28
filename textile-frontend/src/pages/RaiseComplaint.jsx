@@ -140,7 +140,7 @@ export default function RaiseComplaint() {
         />
 
         <button style={S.submitBtn} disabled={submitting} onClick={handleSubmit}>
-          {submitting ? "Submitting…" : "Submit Complaint"}
+          {submitting ? "Submitting…" : "Submit Issue"}
         </button>
       </div>
 

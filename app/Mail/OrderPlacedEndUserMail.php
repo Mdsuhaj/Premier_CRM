@@ -10,10 +10,10 @@ use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
 
 /**
- * Sent to the End User(s) (Field Officers) covering a customer's Taluk
+ * Sent to the Maker(s) (Field Officers) covering a customer's Taluk
  * when that customer places a new order (cart checkout).
  *
- * Flow: CUSTOMER -> Places Order -> CRM creates Order -> Email -> End User
+ * Flow: CUSTOMER -> Places Order -> CRM creates Order -> Email -> Maker
  */
 class OrderPlacedEndUserMail extends Mailable
 {

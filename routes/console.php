@@ -14,3 +14,4 @@ Artisan::command('inspire', function () {
 // scheduler — add a single cron entry:
 //   * * * * * cd /path-to-app && php artisan schedule:run >> /dev/null 2>&1
 Schedule::command('orders:notify-overdue')->dailyAt('08:00');
+Schedule::command('orders:auto-sale-loss')->dailyAt('01:00');

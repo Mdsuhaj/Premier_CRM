@@ -1,6 +1,6 @@
 // src/pages/EndUserEnquiry.jsx
 //
-// Read-only list of orders awaiting approval across the end_user's whole
+// Read-only list of orders awaiting approval across the maker's whole
 // assigned area (Taluk) — not just orders they personally created. Uses
 // GET /orders?scope=area&status=pending, which the backend scopes by the
 // caller's own assigned Taluk(s).
@@ -33,7 +33,7 @@ export default function EndUserEnquiry() {
 
   useEffect(() => {
     const role = localStorage.getItem("role");
-    if (role !== "end_user") { navigate("/login"); return; }
+    if (role !== "maker") { navigate("/login"); return; }
   }, []);
 
   useEffect(() => {

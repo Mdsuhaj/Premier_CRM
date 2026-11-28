@@ -22,7 +22,7 @@ class AuthController extends Controller
         // Try email first
         $user = User::where('email', $identifier)->first();
 
-        // If not found by email, try phone (admin / end_user / system_admin login)
+        // If not found by email, try phone (admin / maker / approver login)
         if (!$user && Schema::hasColumn('users', 'phone')) {
             $user = User::where('phone', $identifier)->first();
         }
@@ -37,7 +37,7 @@ class AuthController extends Controller
             return response()->json(['message' => 'Invalid credentials'], 401);
         }
 
-        // Password check — supports bcrypt (super/sys admin) and plain text (admin/end_user)
+        // Password check — supports bcrypt (super/sys admin) and plain text (admin/maker)
         $dbPassword = $user->getAttributes()['password'];
         $isMatch = strlen($dbPassword) === 60 && str_starts_with($dbPassword, '$2')
             ? \Illuminate\Support\Facades\Hash::check($password, $dbPassword)

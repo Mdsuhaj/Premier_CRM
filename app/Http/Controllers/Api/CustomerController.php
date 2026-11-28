@@ -17,12 +17,12 @@ class CustomerController extends Controller
      *
      * Scoping:
      *   - `customer`  → only their own record (Customers.UserId)
-     *   - `end_user`  → only customers whose Taluk matches one of the
-     *                   end_user's own assigned Taluk(s) (Field Officer,
+     *   - `maker`  → only customers whose Taluk matches one of the
+     *                   maker's own assigned Taluk(s) (Field Officer,
      *                   area-scoped)
-     *   - `admin`     → only customers whose District matches one of the
+     *   - `checker`     → only customers whose District matches one of the
      *                   admin's own assigned District(s)
-     *   - `system_admin` / `super_admin` → full list, unscoped
+     *   - `approver` / `admin` → full list, unscoped
      */
     public function index(Request $request)
     {
@@ -64,57 +64,56 @@ class CustomerController extends Controller
             // SAME row, not just somewhere across the partner's rows —
             // hence one whereExists with both conditions inside it, not two
             // separate ones.
-            $query->whereExists(function ($q) {
+            // Optional filters from Product Selection / Cart Checkout:
+            //   ?area=TNA      -> customers whose ORDERPARTNER.AREACODE = TNA
+            //   ?numberid=9908 -> one specific customer (used to re-load a customer by id)
+            $area = trim((string) $request->query('area', ''));
+            if (strtoupper($area) === 'ALL') {
+                $area = '';   // "All Areas" on Product Selection = every area code this maker has
+            }
+            $numberId = trim((string) $request->query('numberid', ''));
+
+            // A customer can only ever load their OWN ERP record.
+            if ($caller && $caller->role === 'customer') {
+                $numberId = trim((string) Customer::where('UserId', $caller->id)->value('OracleId'));
+                $area = '';
+                if ($numberId === '') {
+                    $query->whereRaw('1 = 0');
+                }
+            }
+            if ($numberId !== '') {
+                $query->where('NUMBERID', $numberId);
+            }
+
+            // Makers only ever see the area codes assigned to them in Admin Master.
+            // $makerCodes: null = ALL codes, [] = nothing assigned yet, else the list.
+            $isMaker = $caller && $caller->role === 'maker';
+            $makerCodes = $isMaker ? $this->makerAreaCodes($caller) : null;
+
+            $query->whereExists(function ($q) use ($area, $makerCodes) {
                 $q->select(DB::raw(1))
                     ->from('ORDERPARTNER as o')
                     ->whereColumn('o.ORDERBUSINESSPARTNERNUMBERID', 'BUSINESSPARTNER.NUMBERID')
                     ->where('o.CUSTOMERSUPPLIERTYPE', '1')
                     ->where('o.ORDERCATEGORYCODE', 'DOM');
+                if ($area !== '') {
+                    $q->where('o.AREACODE', $area);   // ORDERPARTNER.AREACODE = chosen area code
+                }
+                if (!empty($makerCodes)) {
+                    $q->whereIn(DB::raw('UPPER(o.AREACODE)'), $makerCodes);
+                }
             });
 
-            // Scope by end_user's assigned area — Oracle uses TOWN/DISTRICT
-            // (no TALUK column exists in BUSINESSPARTNER). An end_user's
-            // area can come from either the Employee District/Taluk
-            // approval workflow, OR the District field set directly on
-            // their User row via Admin Master (see UserController::store).
-            // Fail closed: if neither is set, show nothing rather than
-            // everything.
-            if ($caller && $caller->role === 'end_user') {
-                $employee = Employee::where('UserId', $caller->id)->first();
-
-                $normalize = function ($raw) {
-                    if (is_array($raw)) {
-                        return array_values(array_filter($raw));
-                    }
-                    if (is_string($raw) && $raw !== '') {
-                        $decoded = json_decode($raw, true);
-                        return (json_last_error() === JSON_ERROR_NONE && is_array($decoded))
-                            ? array_values(array_filter($decoded))
-                            : [$raw];
-                    }
-                    return [];
-                };
-
-                $taluks = $normalize($employee->Taluk ?? $caller->Taluk ?? null);
-                $districts = $normalize($employee->District ?? $caller->District ?? null);
-
-                if (!empty($taluks) || !empty($districts)) {
-                    $query->where(function ($q) use ($taluks, $districts) {
-                        foreach ($taluks as $t) {
-                            $q->orWhereRaw("UPPER(TOWN) LIKE UPPER(?)", ['%' . $t . '%'])
-                                ->orWhereRaw("UPPER(DISTRICT) LIKE UPPER(?)", ['%' . $t . '%']);
-                        }
-                        foreach ($districts as $d) {
-                            $q->orWhereRaw("UPPER(DISTRICT) LIKE UPPER(?)", ['%' . $d . '%']);
-                        }
-                    });
-                } else {
-                    $query->whereRaw('1 = 0'); // no assigned area yet → see nothing
-                }
+            // Fail closed: no codes assigned yet, or a code that is not theirs.
+            if (
+                $isMaker && $makerCodes !== null
+                && (empty($makerCodes) || ($area !== '' && !in_array(strtoupper($area), $makerCodes, true)))
+            ) {
+                $query->whereRaw('1 = 0');
             }
 
             // Scope by admin's assigned District
-            if ($caller && $caller->role === 'admin') {
+            if ($caller && $caller->role === 'checker') {
                 $employee = Employee::where('UserId', $caller->id)->first();
                 $rawDistricts = $employee->District ?? $caller->District ?? null;
                 $districts = [];
@@ -136,9 +135,19 @@ class CustomerController extends Controller
                 }
             }
 
-            return response()->json(
-                $query->orderBy('SHORTNAME')->get()
-            );
+            $partners = $query->orderBy('SHORTNAME')->get();
+
+            \App\Services\CustomerCodeResolver::preload($partners->map(
+                fn ($r) => array_change_key_case((array) $r, CASE_LOWER)['numberid'] ?? null
+            ));
+
+            return response()->json($partners->map(function ($r) {
+                $a = (array) $r;
+                $a['customerCode'] = \App\Services\CustomerCodeResolver::forOracleId(
+                    array_change_key_case($a, CASE_LOWER)['numberid'] ?? null
+                );
+                return $a;
+            })->values());
         }
 
         $query = Customer::with('user');
@@ -148,7 +157,7 @@ class CustomerController extends Controller
             $query->where('UserId', $caller->id);
         }
 
-        if ($caller && $caller->role === 'end_user') {
+        if ($caller && $caller->role === 'maker') {
             $taluks = $this->callerAreas($caller, 'Taluk');
             $districts = $this->callerAreas($caller, 'District');
             $query->where(function ($q) use ($taluks, $districts) {
@@ -160,18 +169,6 @@ class CustomerController extends Controller
                 }
                 if (empty($taluks) && empty($districts)) {
                     $q->whereRaw('1 = 0'); // no assigned area yet → see nothing
-                }
-            });
-        }
-
-        if ($caller && $caller->role === 'admin') {
-            $districts = $this->callerAreas($caller, 'District');
-            $query->where(function ($q) use ($districts) {
-                foreach ($districts as $d) {
-                    $q->orWhere('District', $d);
-                }
-                if (empty($districts)) {
-                    $q->whereRaw('1 = 0'); // no assigned district yet → see nothing
                 }
             });
         }
@@ -192,15 +189,143 @@ class CustomerController extends Controller
             $query->where('Status', $status);
         }
 
-        return response()->json(
-            $query->orderByDesc('Id')->get()
-        );
+        $customers = $query->orderByDesc('Id')->get();
+
+        \App\Services\CustomerCodeResolver::preload($customers->pluck('OracleId'));
+        $customers->each(fn ($c) => $c->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($c)));
+
+        return response()->json($customers);
     }
 
     /**
      * Normalise a caller's own assigned District/Taluk (from their linked
      * Employee record, falling back to the User row) into a clean array.
      */
+
+    /**
+     * GET /api/customer-areas
+     * Area codes for the Product Selection dropdown: AREA.CODE (+ LONGDESCRIPTION),
+     * only areas that actually have domestic customers in ORDERPARTNER.
+     */
+    public function areas(Request $request)
+    {
+        $caller = $request->user();
+        abort_unless($caller && in_array($caller->role, ['maker', 'checker', 'approver', 'admin'], true), 403, 'Not permitted.');
+
+        $all = \Illuminate\Support\Facades\Cache::remember('customer_areas', 600, function () {
+            $rows = DB::connection('oracle')->table('AREA')
+                ->select('CODE', 'LONGDESCRIPTION')
+                ->whereExists(function ($q) {
+                    $q->select(DB::raw(1))
+                        ->from('ORDERPARTNER as o')
+                        ->whereColumn('o.AREACODE', 'AREA.CODE')
+                        ->where('o.CUSTOMERSUPPLIERTYPE', '1')
+                        ->where('o.ORDERCATEGORYCODE', 'DOM');
+                })
+                ->orderBy('CODE')
+                ->get();
+
+            return $rows->map(function ($r) {
+                $r = array_change_key_case((array) $r, CASE_UPPER);
+                return ['code' => trim((string) ($r['CODE'] ?? '')), 'name' => trim((string) ($r['LONGDESCRIPTION'] ?? ''))];
+            })->filter(fn($a) => $a['code'] !== '')->values()->all();
+        });
+
+        // A maker only gets the area codes assigned to them (ALL = every code).
+        if ($caller->role === 'maker') {
+            $mine = $this->makerAreaCodes($caller);
+            if ($mine !== null) {
+                $all = array_values(array_filter($all, fn($a) => in_array(strtoupper($a['code']), $mine, true)));
+            }
+        }
+
+        return response()->json($all);
+    }
+
+    /**
+     * GET /api/customer-search?q=...
+     * Search-bar lookup on Product Selection: matches customer code (NUMBERID) or
+     * name (SHORTNAME) and returns the area code too, so choosing a result can
+     * fill the Area + Customer dropdowns.
+     */
+    public function search(Request $request)
+    {
+        $caller = $request->user();
+        abort_unless($caller && in_array($caller->role, ['maker', 'checker', 'approver', 'admin'], true), 403, 'Not permitted.');
+
+        $q = trim((string) $request->query('q', ''));
+        if ($q === '') {
+            return response()->json([]);
+        }
+        $like = '%' . strtoupper($q) . '%';
+
+        // Makers can only find customers inside their own area codes.
+        $makerCodes = $caller->role === 'maker' ? $this->makerAreaCodes($caller) : null;
+        if ($caller->role === 'maker' && $makerCodes !== null && empty($makerCodes)) {
+            return response()->json([]);
+        }
+
+        $rows = DB::connection('oracle')->table('BUSINESSPARTNER as b')
+            ->join('ORDERPARTNER as o', 'o.ORDERBUSINESSPARTNERNUMBERID', '=', 'b.NUMBERID')
+            ->where('o.CUSTOMERSUPPLIERTYPE', '1')
+            ->where('o.ORDERCATEGORYCODE', 'DOM')
+            ->whereNotNull('b.SHORTNAME')
+            ->whereNotNull('o.AREACODE')
+            ->when(!empty($makerCodes), fn($qq) => $qq->whereIn(DB::raw('UPPER(o.AREACODE)'), $makerCodes))
+            ->where(function ($w) use ($like) {
+                $w->whereRaw('UPPER(b.SHORTNAME) LIKE ?', [$like])
+                    ->orWhereRaw('UPPER(o.CUSTOMERSUPPLIERCODE) LIKE ?', [$like])
+                    ->orWhereRaw('TO_CHAR(b.NUMBERID) LIKE ?', [$like]);
+            })
+            ->select('b.NUMBERID', 'b.SHORTNAME', 'b.TOWN', 'b.DISTRICT', 'b.ADDRESSPHONENUMBER', 'b.EMAILADDRESS', 'o.AREACODE', 'o.CUSTOMERSUPPLIERCODE')
+            ->distinct()
+            ->orderBy('b.SHORTNAME')
+            ->limit(30)
+            ->get();
+
+        return response()->json($rows->map(function ($r) {
+            $r = array_change_key_case((array) $r, CASE_UPPER);
+            return [
+                'numberid' => trim((string) $r['NUMBERID']),
+                'shortname' => trim((string) $r['SHORTNAME']),
+                'areacode' => trim((string) $r['AREACODE']),
+                'town' => trim((string) ($r['TOWN'] ?? '')),
+                'district' => trim((string) ($r['DISTRICT'] ?? '')),
+                'phone' => trim((string) ($r['ADDRESSPHONENUMBER'] ?? '')),
+                'email' => trim((string) ($r['EMAILADDRESS'] ?? '')),
+                'customerCode' => trim((string) ($r['CUSTOMERSUPPLIERCODE'] ?? '')),
+            ];
+        })->values());
+    }
+
+    /** GET /api/my-customer — the logged-in CUSTOMER's own ERP customer (used by their Product Selection). */
+    public function mine(Request $request)
+    {
+        $caller = $request->user();
+        abort_unless($caller && $caller->role === 'customer', 403, 'Not permitted.');
+        $c = Customer::where('UserId', $caller->id)->first();
+        abort_if(!$c || trim((string) $c->OracleId) === '', 404, 'Your account is not linked to an ERP customer yet. Please contact the sales team.');
+        return response()->json([
+            'numberid' => trim((string) $c->OracleId),
+            'customerCode' => \App\Services\CustomerCodeResolver::forOracleId($c->OracleId),
+            'name' => $c->Name,
+            'status' => $c->Status,
+        ]);
+    }
+
+    /**
+     * Area codes a MAKER may use (Admin Master -> Area Codes, stored comma-separated in
+     * users.AreaCodes, or the single word ALL).  null = every code, [] = none assigned.
+     */
+    private function makerAreaCodes($caller): ?array
+    {
+        $raw = strtoupper(trim((string) ($caller->AreaCodes ?? '')));
+        if ($raw === 'ALL') {
+            return null;
+        }
+        return array_values(array_unique(array_filter(array_map('trim', explode(',', $raw)))));
+    }
+
     private function callerAreas($caller, string $field): array
     {
         $employee = Employee::where('UserId', $caller->id)->first();
@@ -234,7 +359,7 @@ class CustomerController extends Controller
             return response()->json(['message' => 'You can only view your own account.'], 403);
         }
 
-        if ($caller && $caller->role === 'end_user') {
+        if ($caller && $caller->role === 'maker') {
             $taluks = $this->callerAreas($caller, 'Taluk');
             $districts = $this->callerAreas($caller, 'District');
             $matchTaluk = !empty($taluks) && in_array($customer->Taluk, $taluks, true);
@@ -244,12 +369,7 @@ class CustomerController extends Controller
             }
         }
 
-        if ($caller && $caller->role === 'admin') {
-            $districts = $this->callerAreas($caller, 'District');
-            if (!in_array($customer->District, $districts, true)) {
-                return response()->json(['message' => 'This customer is outside your assigned District(s).'], 403);
-            }
-        }
+        $customer->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($customer));
 
         return response()->json($customer);
     }
@@ -258,7 +378,7 @@ class CustomerController extends Controller
      * POST /api/customers
      *
      * Creates the Customer record AND a linked `users` row so the
-     * customer can log in themselves — matching the admin/end_user
+     * customer can log in themselves — matching the admin/maker
      * pattern (username = phone, password = dob), but for customers:
      *   - username = Shop Name (Customers.Name)
      *   - password = Phone number (Customers.Phone)
@@ -307,18 +427,18 @@ class CustomerController extends Controller
 
         // Same area scoping used for viewing customers (index()/show()),
         // now enforced on creation too:
-        //   - Field Officer (end_user): can only add a customer inside
-        //     their own assigned District AND Taluk — e.g. an end_user
+        //   - Field Officer (maker): can only add a customer inside
+        //     their own assigned District AND Taluk — e.g. a maker
         //     assigned to Madurai / Madurai North + Tirumangalam can only
         //     create customers in exactly that district+taluk combination.
         //   - Marketing (admin): can only add a customer inside their own
         //     assigned District(s) — any taluk within that district is
         //     fine (e.g. a Madurai admin can add a customer in any taluk
         //     of Madurai, but not in another district).
-        //   - System Admin (and Super Admin): unrestricted — can add a
+        //   - Approver (and Admin): unrestricted — can add a
         //     customer for any district/taluk, regardless of their own
         //     assignment.
-        if ($caller && $caller->role === 'end_user') {
+        if ($caller && $caller->role === 'maker') {
             $taluks = $this->callerAreas($caller, 'Taluk');
             $districts = $this->callerAreas($caller, 'District');
             $matchTaluk = !empty($taluks) && in_array($validated['taluk'], $taluks, true);
@@ -330,14 +450,6 @@ class CustomerController extends Controller
             }
         }
 
-        if ($caller && $caller->role === 'admin') {
-            $districts = $this->callerAreas($caller, 'District');
-            if (empty($districts) || !in_array($validated['district'], $districts, true)) {
-                return response()->json([
-                    'message' => 'You can only add customers in your own assigned District(s).',
-                ], 403);
-            }
-        }
 
         $emails = array_values(array_filter($validated['emails'] ?? [], fn($e) => !empty($e)));
         $phones = array_values(array_filter($validated['phones'] ?? [], fn($p) => !empty($p)));

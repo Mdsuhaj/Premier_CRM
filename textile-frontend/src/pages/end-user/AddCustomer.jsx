@@ -1,10 +1,10 @@
 // src/pages/end-user/AddCustomer.jsx
 //
-// Add Customer for the "end_user" role (area/taluk-scoped field officer).
+// Add Customer for the "maker" role (area/taluk-scoped field officer).
 // Same fields as src/pages/master/AddCustomer.jsx, with two differences:
 //   1. Uses EndUserLayout instead of the admin Layout.
 //   2. The Primary Address's District/Taluk are locked to whatever the
-//      logged-in end_user is assigned to (read from localStorage, same
+//      logged-in maker is assigned to (read from localStorage, same
 //      source EndUserLayout uses for its sidebar area badge) — a field
 //      officer can only register customers inside their own area.
 //      A second address (if added) is still freely pickable, in case the
@@ -383,7 +383,7 @@ export default function AddCustomer() {
 
                 {locked && (
                   <LockedNote>
-                    📍 Locked to your assigned area{assignedDistrict ? ` — ${assignedDistrict}, ${singleAssignedTaluk}` : ` — ${assignedTaluks.join(", ")}`}. Contact your District Admin to register a customer outside your area.
+                    📍 Locked to your assigned area{assignedDistrict ? ` — ${assignedDistrict}, ${singleAssignedTaluk}` : ` — ${assignedTaluks.join(", ")}`}. Contact your District Checker to register a customer outside your area.
                   </LockedNote>
                 )}
 

@@ -1,7 +1,7 @@
 // src/pages/master/AdminMasterUsers.jsx
 //
-// Admin Master — "New User" page. Lists every end_user / admin /
-// system_admin login account and lets Super Admin add, edit, or delete
+// Admin Master — "New User" page. Lists every maker / admin /
+// approver login account and lets Admin add, edit, or delete
 // them. This is independent of the Employee / District-Taluk approval
 // workflow (pages/master/AllocationSystemAdmin.jsx etc.) — accounts
 // created here are live immediately with whatever Active status is set,
@@ -16,9 +16,9 @@ import API from "../../services/api";
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 
 const ROLE_LABELS = {
-  end_user: "End User",
-  admin: "Admin",
-  system_admin: "System Admin",
+  maker: "Maker",
+  checker: "Checker",
+  approver: "Approver",
 };
 
 const Badge = ({ text }) => {
@@ -32,11 +32,11 @@ const Badge = ({ text }) => {
 
 const RoleBadge = ({ role }) => {
   const palette = {
-    end_user: { bg: "rgba(91,155,217,0.12)", color: "#1F5C99", border: "rgba(91,155,217,0.30)" },
-    admin: { bg: "rgba(46,122,114,0.12)", color: "#1F5C99", border: "rgba(46,122,114,0.28)" },
-    system_admin: { bg: "rgba(214,148,38,0.14)", color: "#8A5A0E", border: "rgba(214,148,38,0.30)" },
+    maker: { bg: "rgba(91,155,217,0.12)", color: "#1F5C99", border: "rgba(91,155,217,0.30)" },
+    checker: { bg: "rgba(46,122,114,0.12)", color: "#1F5C99", border: "rgba(46,122,114,0.28)" },
+    approver: { bg: "rgba(214,148,38,0.14)", color: "#8A5A0E", border: "rgba(214,148,38,0.30)" },
   };
-  const p = palette[role] || palette.end_user;
+  const p = palette[role] || palette.maker;
   return (
     <span style={{ background: p.bg, color: p.color, border: `1px solid ${p.border}`, padding: "3px 12px", borderRadius: 20, fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }}>
       {ROLE_LABELS[role] || role}
@@ -129,7 +129,7 @@ export default function AdminMasterUsers() {
   });
 
   return (
-    <Layout pageTitle="Admin Master" pageSubtitle="Create and manage End User, Admin and System Admin accounts">
+    <Layout pageTitle="Admin Master" pageSubtitle="Create and manage Maker, Checker and Approver accounts">
       {error && (
         <div style={{ marginBottom: 16, background: "rgba(178,58,58,0.08)", border: "1px solid rgba(178,58,58,0.25)", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#B23A3A" }}>
           {error}
@@ -151,9 +151,9 @@ export default function AdminMasterUsers() {
             style={{ padding: "8px 12px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 13, fontFamily: FONT, background: themeG.card, color: themeG.textMain, outline: "none", cursor: "pointer" }}
           >
             <option value="All">All</option>
-            <option value="end_user">End User</option>
-            <option value="admin">Admin</option>
-            <option value="system_admin">System Admin</option>
+            <option value="maker">Maker</option>
+            <option value="checker">Checker</option>
+            <option value="approver">Approver</option>
           </select>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -183,7 +183,7 @@ export default function AdminMasterUsers() {
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr style={{ borderBottom: `1px solid ${themeG.border}` }}>
-                {["Username", "User ID", "Designation", "District", "Role", "Status", "Actions"].map((h) => (
+                {["Username", "User ID", "Designation", "District / Area Codes", "Role", "Status", "Actions"].map((h) => (
                   <th key={h} style={{ textAlign: "center", fontSize: 11, padding: "10px 12px", textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 600, whiteSpace: "nowrap", color: "#FFFFFF", background: "#1F3A63" }}>
                     {h}
                   </th>
@@ -200,7 +200,7 @@ export default function AdminMasterUsers() {
                   <td style={{ padding: "12px 12px", fontSize: 14, color: themeG.textMain, fontWeight: 500, textAlign: "center" }}>{a.name}</td>
                   <td style={{ padding: "12px 12px", fontSize: 13, color: themeG.accent, fontWeight: 600, whiteSpace: "nowrap", textAlign: "center" }}>{a.email}</td>
                   <td style={{ padding: "12px 12px", fontSize: 13, color: themeG.textSub, whiteSpace: "nowrap", textAlign: "center" }}>{a.Designation || "—"}</td>
-                  <td style={{ padding: "12px 12px", fontSize: 13, color: themeG.textSub, whiteSpace: "nowrap", textAlign: "center" }}>{a.District || "—"}</td>
+                  <td style={{ padding: "12px 12px", fontSize: 13, color: themeG.textSub, whiteSpace: "nowrap", textAlign: "center" }}>{a.role === "maker" ? (a.AreaCodes || "—") : a.role === "customer" ? (a.AreaCodes || a.District || "—") : (a.District || "—")}</td>
                   <td style={{ padding: "12px 12px", whiteSpace: "nowrap", textAlign: "center" }}><RoleBadge role={a.role} /></td>
                   <td style={{ padding: "12px 12px", whiteSpace: "nowrap", textAlign: "center" }}><Badge text={(a.Status || "active").toLowerCase()} /></td>
                   <td style={{ padding: "12px 12px", textAlign: "center" }}>

@@ -9,11 +9,11 @@ use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
 
 /**
- * Sent to System Admin(s) when an Admin submits a stock allocation on the
- * Marketing Review (Batches) page — i.e. clicks "Approval" as Admin, which
- * saves & submits the allocation for System Admin's decision.
+ * Sent to Approver(s) when a Checker submits a stock allocation on the
+ * Marketing Review (Batches) page — i.e. clicks "Approval" as Checker, which
+ * saves & submits the allocation for Approver's decision.
  *
- * Flow: ADMIN -> Allots (Allocates) Order -> CRM updates Order -> Email -> System Admin
+ * Flow: ADMIN -> Allots (Allocates) Order -> CRM updates Order -> Email -> Approver
  */
 class AllocationSubmittedMail extends Mailable
 {

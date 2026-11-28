@@ -3,9 +3,9 @@
 // Order Details — now the "Today's Orders" page.
 //
 // Every view on this page (Today's Inquiries / Pending Allocation / Full
-// Allocation / Awaiting Approval / All Allocation for Admin & Super Admin;
+// Allocation / Awaiting Approval / All Allocation for Checker & Admin;
 // Approved Orders Today / ERP Transfer Pending / ERP SO Created / Edit
-// Allocation for System Admin) shows ONLY orders placed TODAY. The full,
+// Allocation for Approver) shows ONLY orders placed TODAY. The full,
 // all-time list lives on the Order List page (/master/orders).
 //
 // Expired Partials: the old standalone /master/partial-expired page is gone.
@@ -18,7 +18,7 @@
 // `forcedView`. In that mode nothing changes — no today-only filter, the
 // old date picker is kept, and the heading stays "Order details".
 //
-// Read-only page except System Admin's Edit Allocation view and the Reject /
+// Read-only page except Approver's Edit Allocation view and the Reject /
 // Sale Loss buttons of the Pending Final Approval view (used when embedded).
 //
 // Product Code: shows Oracle's real ORDERITEMCODE (same as Marketing Review).
@@ -40,7 +40,7 @@ import API from "../../services/api";
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 const PARTIAL_WINDOW_HOURS = 48;
 
-// System Admin's drill-downs.
+// Approver's drill-downs.
 const SYSADMIN_VIEWS = [
   // Pending Final Approval and Rejected Orders live HERE (Order Details),
   // not on the Order List page.
@@ -53,12 +53,12 @@ const SYSADMIN_VIEWS = [
 ];
 
 // Views that are NOT limited to today's orders. Empty = every view on the
-// Today's Orders page shows today's orders only. If System Admin should also
+// Today's Orders page shows today's orders only. If Approver should also
 // see OLDER orders still waiting for approval, put "pending_final_approval"
 // (and/or "rejected_orders") in this list.
 const ALL_DATE_VIEWS = [];
 
-// Admin's drill-downs — match Admin's stat cards on Marketing Review.
+// Checker's drill-downs — match Checker's stat cards on Marketing Review.
 const ADMIN_VIEWS = [
   { id: "today_inquiries", label: "Today's Inquiries" },
   { id: "pending_allocation", label: "Pending Allocation" },
@@ -67,7 +67,7 @@ const ADMIN_VIEWS = [
   { id: "available_stock", label: "All Allocation" },
 ];
 
-// Super Admin — Admin's views plus three ERP/rejection-tracking views.
+// Admin — Checker's views plus three ERP/rejection-tracking views.
 const SUPERADMIN_VIEWS = [
   ...ADMIN_VIEWS,
   { id: "erp_transfer_pending", label: "ERP Transfer Pending" },
@@ -103,6 +103,18 @@ const CLOTH_GROUPS = [
 const normalize = (v) => (v ?? "").toString().trim().toLowerCase().replace(/\s+/g, " ");
 
 const UOM_LABEL_OVERRIDES = { Meter: "Mtr", Box: "Cases" };
+// Total on top; for 50/100-pcs orders the split is listed underneath (same look as Marketing Review).
+const SplitQty = ({ total, a50, a100, split }) => (
+  <div style={{ lineHeight: 1.35, whiteSpace: "nowrap" }}>
+    <div style={{ fontWeight: 600 }}>{total}</div>
+    {split && (
+      <div style={{ fontSize: 12, fontWeight: 700, color: "#1D6FE8", whiteSpace: "nowrap" }}>
+        <div>50 Pcs: {a50 || 0}</div>
+        <div>100 Pcs: {a100 || 0}</div>
+      </div>
+    )}
+  </div>
+);
 function uomLabel(value) {
   return UOM_LABEL_OVERRIDES[value] || value;
 }
@@ -125,8 +137,8 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
   const S = buildStyles(themeG);
 
   const role = localStorage.getItem("role") || "";
-  const isSystemAdminRole = role === "system_admin";
-  const isSuperAdminRole = role === "super_admin";
+  const isSystemAdminRole = role === "approver";
+  const isSuperAdminRole = role === "admin";
   const VIEWS = isSystemAdminRole ? SYSADMIN_VIEWS : isSuperAdminRole ? SUPERADMIN_VIEWS : ADMIN_VIEWS;
   const defaultViewId = VIEWS[0].id;
 
@@ -156,7 +168,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
   const [ok, setOk] = useState("");
   const [busyIds, setBusyIds] = useState(() => new Set());
 
-  // ── Edit Allocation (System Admin only) ──
+  // ── Edit Allocation (Approver only) ──
   const [editingRows, setEditingRows] = useState(() => new Set());
   const [editQtyInputs, setEditQtyInputs] = useState({});
   const [editMeterInputs, setEditMeterInputs] = useState({});
@@ -235,6 +247,11 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
 
   const uomOf = (row) => row.uom || row.UOM || row.Uom || null;
   const meterOf = (row) => row.meters || row.Meters || row.meter || row.Meter || null;
+  // Total Mtr for the row (matches Marketing Review); falls back to the per-case Mtr if no total is stored.
+  const totalMtrOf = (row) => {
+    const t = Number(row.totalMtr);
+    return t > 0 ? `${Math.round(t * 100) / 100}` : (meterOf(row) || null);
+  };
   const erpStatusOf = (row) => row.erpStatus || row.ErpStatus || row.erp_status || null;
 
   const load = async () => {
@@ -354,7 +371,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
     }
   };
 
-  // ── Edit Allocation actions (System Admin only) ──
+  // ── Edit Allocation actions (Approver only) ──
   const startEdit = (row) => {
     setEditingRows((s) => new Set(s).add(row.allocationId));
     setEditQtyInputs((s) => ({ ...s, [row.allocationId]: row.allocatedQty || 0 }));
@@ -493,9 +510,9 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
 
   return (
     <Shell pageTitle={embedded ? "Sales Order" : "Today's Orders"}>
-      
+
       <p style={S.headingSub}>
-       
+
         {showExpired
           ? `Expired Partials — orders still short of their requested qty ${PARTIAL_WINDOW_HOURS} hours after the first allocation. Total: ${visible.length}.`
           : (
@@ -506,7 +523,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
               {view === "pending_allocation" && ` Total: ${visible.length} line(s) still awaiting full allocation.`}
               {view === "full_allocation" && ` Total: ${visible.length} fully allocated line(s).`}
               {view === "available_stock" && ` Total available: ${totalAvailableSum.toLocaleString()} Pcs.`}
-              {view === "awaiting_approval" && ` Total: ${rows.length} line(s) awaiting System Admin's decision.`}
+              {view === "awaiting_approval" && ` Total: ${rows.length} line(s) awaiting Approver's decision.`}
               {view === "pending_final_approval" && ` Total: ${visible.length} order(s) waiting for your approval.`}
               {view === "rejected_orders" && ` Total: ${rows.length} rejected order(s).`}
               {view === "erp_so_created" && ` Total: ${rows.length} order(s) transferred to ERP.`}
@@ -648,7 +665,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
                       {(isEditAlloc || isRejectedView) && <td style={S.td}>{productCodeOf(r)}</td>}
                       <td style={S.td}>{uomOf(r) ? uomLabel(uomOf(r)) : "—"}</td>
                       {!isEditAlloc && !isRejectedView && <td style={S.td}>{productCodeOf(r)}</td>}
-                      {(!isSysAdminStyleView || view === "edit_allocation") && <td style={S.td}>{r.requestedQty ?? "—"}</td>}
+                      {(!isSysAdminStyleView || view === "edit_allocation") && <td style={S.td}><SplitQty total={r.requestedQty ?? "—"} a50={r.qty50} a100={r.qty100} split={r.isSplit} /></td>}
                       <td style={S.td}>
                         {view === "edit_allocation" && editingRows.has(r.allocationId) ? (
                           <input
@@ -663,7 +680,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
                             style={S.editInput}
                           />
                         ) : (
-                          r.allocatedQty
+                          <SplitQty total={r.allocatedQty} a50={r.alloc50} a100={r.alloc100} split={r.isSplit} />
                         )}
                       </td>
                       <td style={S.td}>
@@ -675,7 +692,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
                             style={{ ...S.editInput, textAlign: "center" }}
                           />
                         ) : (
-                          meterOf(r) || "—"
+                          totalMtrOf(r) || "—"
                         )}
                       </td>
                       {isSysAdminStyleView && <td style={S.td}>{erpStatusBadge(r)}</td>}

@@ -26,37 +26,31 @@ class DashboardController extends Controller
         $productQ = Product::query();
 
         // Scope by role — District/Taluk are multi-value (JSON array) on
-        // the caller's Employee record. If the end_user has no assigned
+        // the caller's Employee record. If the maker has no assigned
         // Taluk(s), fall back to their District, and if that's also empty,
         // show ALL orders in their area (unscoped). An empty area list must
         // NOT be passed to whereIn() — that would match zero rows and show
         // 0 on every dashboard card, which is the bug being fixed here.
-        if ($user->role === 'end_user') {
+        if ($user->role === 'maker') {
             $taluks = $this->callerAreas($user, 'Taluk');
             if (!empty($taluks)) {
                 $customerQ->whereIn('Taluk', $taluks);
                 $customerIds = Customer::whereIn('Taluk', $taluks)->pluck('Id');
-                $orderQ->where(function ($q) use ($user, $customerIds) {
-                    $q->where('CreatedBy', $user->id)
-                        ->orWhereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
-                });
+                $orderQ->where($this->endUserOrderScope($user, $customerIds));
             } else {
                 // No taluk assigned — try district fallback
                 $districts = $this->callerAreas($user, 'District');
                 if (!empty($districts)) {
                     $customerQ->whereIn('District', $districts);
                     $customerIds = Customer::whereIn('District', $districts)->pluck('Id');
-                    $orderQ->where(function ($q) use ($user, $customerIds) {
-                        $q->where('CreatedBy', $user->id)
-                            ->orWhereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
-                    });
+                    $orderQ->where($this->endUserOrderScope($user, $customerIds));
                 } else {
                     // No area assigned at all — still show orders this
-                    // end_user personally placed, rather than nothing.
+                    // maker personally placed, rather than nothing.
                     $orderQ->where('CreatedBy', $user->id);
                 }
             }
-        } elseif ($user->role === 'admin') {
+        } elseif ($user->role === 'checker') {
             $districts = $this->callerAreas($user, 'District');
             if (!empty($districts)) {
                 $customerQ->whereIn('District', $districts);
@@ -64,7 +58,7 @@ class DashboardController extends Controller
             }
         }
 
-        if ($user->role === 'system_admin') {
+        if ($user->role === 'approver') {
             $orderQ->whereExists(function ($q) {
                 $q->from('sale_order_line')
                     ->whereColumn('sale_order_line.CrmOrderId', 'Orders.Id')
@@ -79,7 +73,7 @@ class DashboardController extends Controller
         $totalOrders = (clone $orderQ)->count();
         $approvedOrders = (clone $orderQ)->whereIn('Status', ['approved', 'processing', 'dispatched', 'delivered'])->count();
         $pendingOrders = (clone $orderQ)->where('Status', 'pending')->count();
-        $rejectedOrders = (clone $orderQ)->where('Status', 'declined')->count();
+        $rejectedOrders = (clone $orderQ)->whereIn('Status', ['declined', 'rejected'])->count();
 
         $recentOrders = (clone $orderQ)
             ->orderBy('CreatedAt', 'desc')
@@ -117,9 +111,9 @@ class DashboardController extends Controller
      *
      * Operational dashboard per the O2C blueprint (Section 5). Scoped the
      * same way as OrderController::index():
-     *   - end_user  → only orders for customers in their own assigned Taluk(s)
+     *   - maker  → only orders for customers in their own assigned Taluk(s)
      *   - admin     → only orders for customers in their own District(s)
-     *   - system_admin / super_admin → everything
+     *   - approver / admin → everything
      *   - customer  → blocked, this is a staff dashboard
      *
      * NOTE ON ACCURACY: a few widgets are best-effort approximations until
@@ -145,29 +139,23 @@ class DashboardController extends Controller
 
         $query = Order::with(['customer', 'product']);
 
-        if ($caller->role === 'end_user') {
+        if ($caller->role === 'maker') {
             $taluks = $this->callerAreas($caller, 'Taluk');
             if (!empty($taluks)) {
                 $customerIds = Customer::whereIn('Taluk', $taluks)->pluck('Id');
-                $query->where(function ($q) use ($caller, $customerIds) {
-                    $q->where('CreatedBy', $caller->id)
-                        ->orWhereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
-                });
+                $query->where($this->endUserOrderScope($caller, $customerIds));
             } else {
                 $districts = $this->callerAreas($caller, 'District');
                 if (!empty($districts)) {
                     $customerIds = Customer::whereIn('District', $districts)->pluck('Id');
-                    $query->where(function ($q) use ($caller, $customerIds) {
-                        $q->where('CreatedBy', $caller->id)
-                            ->orWhereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
-                    });
+                    $query->where($this->endUserOrderScope($caller, $customerIds));
                 } else {
                     $query->where('CreatedBy', $caller->id);
                 }
             }
         }
 
-        if ($caller->role === 'admin') {
+        if ($caller->role === 'checker') {
             $districts = $this->callerAreas($caller, 'District');
             if (!empty($districts)) {
                 $customerIds = Customer::whereIn('District', $districts)->pluck('Id');
@@ -175,23 +163,31 @@ class DashboardController extends Controller
             }
         }
 
-        if ($caller->role === 'system_admin') {
-            $query->whereExists(function ($q) {
-                $q->from('sale_order_line')
-                    ->whereColumn('sale_order_line.CrmOrderId', 'Orders.Id')
-                    ->where('sale_order_line.USERPRIMARYQUANTITY', '>', 0);
+        if ($caller->role === 'approver') {
+            // Allocated orders, plus Rejected / Sale Loss ones (their allocation line is removed).
+            $query->where(function ($w) {
+                $w->whereExists(function ($q) {
+                    $q->from('sale_order_line')
+                        ->whereColumn('sale_order_line.CrmOrderId', 'Orders.Id')
+                        ->where('sale_order_line.USERPRIMARYQUANTITY', '>', 0);
+                })->orWhereIn('Status', ['rejected', 'declined', 'sale_loss']);
             });
         }
-
         $orders = $query->get();
         $today = now()->toDateString();
+
+        // Rejected orders = status "rejected" (Reject button) or "declined" (system-admin reject),
+        // matched without caring about upper/lower case.
+        $rejectedSet = $orders->filter(
+            fn($o) => in_array(strtolower(trim((string) $o->Status)), ['rejected', 'declined'], true)
+        );
 
         // ── 1. Enquiry Status ──────────────────────────────────────────
         $enquiryStatus = [
             'total' => $orders->count(),
             'pending' => $orders->where('Status', 'pending')->count(),
             'approved' => $orders->whereIn('Status', ['approved', 'processing', 'dispatched', 'delivered'])->count(),
-            'rejected' => $orders->where('Status', 'declined')->count(),
+            'rejected' => $rejectedSet->count(),
         ];
 
         // ── 2. Total Orders Placed ─────────────────────────────────────
@@ -257,11 +253,11 @@ class DashboardController extends Controller
             ])->values();
 
         // ── 6. Sales Loss Indication ─────────────────────────────────────
-        $declined = $orders->where('Status', 'declined');
+        $saleLossOrders = $orders->where('Status', 'sale_loss');
         $salesLoss = [
-            'count' => $declined->count(),
-            'value' => (float) $declined->sum('TotalAmount'),
-            'list' => $declined->map(fn($o) => [
+            'count' => $saleLossOrders->count(),
+            'value' => (float) $saleLossOrders->sum('TotalAmount'),
+            'list' => $saleLossOrders->map(fn($o) => [
                 'code' => $o->Code,
                 'customer' => $o->customer->Name ?? '—',
                 'value' => (float) $o->TotalAmount,
@@ -293,7 +289,7 @@ class DashboardController extends Controller
             'total' => $orders->count(),
             'pending' => $orders->where('Status', 'pending')->count(),
             'approved' => $orders->whereIn('Status', ['approved', 'processing', 'dispatched', 'delivered'])->count(),
-            'rejected' => $orders->where('Status', 'declined')->count(),
+            'rejected' => $rejectedSet->count(),
             'rejectedIndents' => $duplicates->count(),
         ];
 
@@ -335,9 +331,9 @@ class DashboardController extends Controller
 
         $customerQ = Customer::query()->where('Status', 'approved');
 
-        if ($caller->role === 'end_user') {
+        if ($caller->role === 'maker') {
             $customerQ->whereIn('Taluk', $this->callerAreas($caller, 'Taluk'));
-        } elseif ($caller->role === 'admin') {
+        } elseif ($caller->role === 'checker') {
             $customerQ->whereIn('District', $this->callerAreas($caller, 'District'));
         }
 
@@ -361,6 +357,8 @@ class DashboardController extends Controller
             ->get()
             ->groupBy('CustomerId');
 
+        \App\Services\CustomerCodeResolver::preload($customers->pluck('OracleId'));
+
         $rows = $customers->map(function ($c) use ($overdueOrders, $openComplaints, $onHoldOrders) {
             $overdue = $overdueOrders->get($c->Id, collect());
             $complaints = $openComplaints->get($c->Id, collect());
@@ -379,7 +377,7 @@ class DashboardController extends Controller
 
             return [
                 'customerId' => $c->Id,
-                'code' => $c->Code,
+                'code' => \App\Services\CustomerCodeResolver::forCustomer($c),
                 'name' => $c->Name,
                 'creditLimit' => (float) ($c->CreditLimit ?? 0),
                 'outstanding' => (float) ($c->Outstanding ?? 0),
@@ -409,6 +407,29 @@ class DashboardController extends Controller
      * Normalise a caller's own assigned District/Taluk. Mirrors
      * CustomerController::callerAreas() / OrderController::callerAreas().
      */
+
+    /**
+     * A Maker's orders: the ones THEY placed, plus orders their area's
+     * customers placed themselves (cart checkout). Orders placed by another
+     * staff member (another Maker / Checker) are never included, even when
+     * that person covers the same city / district.
+     */
+    private function endUserOrderScope($user, $customerIds): \Closure
+    {
+        $staffIds = \App\Models\User::whereIn('role', ['maker', 'checker', 'approver', 'admin'])->pluck('id');
+
+        return function ($q) use ($user, $customerIds, $staffIds) {
+            $q->where('CreatedBy', $user->id)
+                ->orWhere(function ($q2) use ($customerIds, $staffIds) {
+                    $q2->whereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds)
+                        ->where(function ($q3) use ($staffIds) {
+                            $q3->whereNull('CreatedBy')
+                                ->orWhereNotIn('CreatedBy', $staffIds->isEmpty() ? [0] : $staffIds);
+                        });
+                });
+        };
+    }
+
     private function callerAreas($caller, string $field): array
     {
         $employee = Employee::where('UserId', $caller->id)->first();

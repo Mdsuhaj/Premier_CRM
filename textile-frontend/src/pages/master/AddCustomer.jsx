@@ -6,7 +6,7 @@ import { getG } from "../../theme";
 import API from "../../services/api";
 
 // Own assigned District(s), as cached at login (see Login.jsx) — same key
-// the end_user Add Customer form and Quick Add already read. Stored as a
+// the maker Add Customer form and Quick Add already read. Stored as a
 // JSON array (or a plain string, for older records); normalise either
 // shape into a clean string array.
 function readAssignedAreas(key) {
@@ -115,10 +115,10 @@ export default function AddCustomer() {
 
   // Marketing (admin) can only add customers inside their own assigned
   // District(s) — same rule enforced server-side in
-  // CustomerController::store(). System Admin (and anyone else landing on
+  // CustomerController::store(). Approver (and anyone else landing on
   // this page) stays fully unrestricted.
   const role = localStorage.getItem("role") || "";
-  const assignedDistricts = role === "admin" ? readAssignedAreas("District") : [];
+  const assignedDistricts = role === "checker" ? readAssignedAreas("District") : [];
   const districtLocked = assignedDistricts.length > 0;
   const singleAssignedDistrict = assignedDistricts.length === 1 ? assignedDistricts[0] : "";
 
@@ -350,7 +350,7 @@ export default function AddCustomer() {
                 </Field>
                 <Field label="District" required>
                   {idx === 0 && districtLocked && assignedDistricts.length <= 1 ? (
-                    <Input value={addr.district || "Not set — contact System Admin"} disabled />
+                    <Input value={addr.district || "Not set — contact Approver"} disabled />
                   ) : idx === 0 && districtLocked ? (
                     <Select value={addr.district} onChange={(e) => handleAddressDistrictChange(addr.id, e.target.value)}>
                       <option value="">Select district…</option>

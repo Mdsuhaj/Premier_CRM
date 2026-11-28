@@ -5,8 +5,8 @@
 //  1. <ConfirmProvider> (mounted once in main.jsx) renders the dialog and installs
 //     a click guard for buttons that carry a data-confirm attribute. It is
 //     OPT-IN: only the buttons that hand an order to the next person
-//     (End User -> Admin -> System Admin -> ERP) have it, e.g.
-//         <button data-confirm="Submit this enquiry to Admin?">Submit</button>
+//     (Maker -> Checker -> Approver -> ERP) have it, e.g.
+//         <button data-confirm="Submit this enquiry to Checker?">Submit</button>
 //     The first click opens "Are you sure?"; only after OK is the click replayed.
 //  2. askConfirm({ title, message, confirmText }) -> Promise<boolean> can be
 //     called from any handler for a one-off confirmation.

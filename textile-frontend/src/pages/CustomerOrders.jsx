@@ -1,7 +1,7 @@
 // src/pages/CustomerOrders.jsx
 //
 // TABLE REDESIGN (latest): previously this showed a product-line table
-// (Sort No / Shade No / Product Description / Qty / UOM / Color / Type /
+// (Short No / Shade No / Product Description / Qty / UOM / Color / Type /
 // Status) built mostly from dummy placeholder fields (dummyShadeNo(),
 // dummyDescription(), dummyType(), DUMMY_SWATCHES), and never surfaced
 // the order's own Code, the customer's name, who's following it up, or
@@ -59,16 +59,18 @@ import CustomerLayout from "../components/CustomerLayout";
 import { useTheme } from "../ThemeContext";
 import { getG, statusColor } from "../theme";
 import API from "../services/api";
+import { isSaleLossStatus } from "../utils/orderStatus";
 
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 
-const TABLE_HEADERS = ["S.No", "Enquiry No", "Enquiry Date", "Customer Name", "Sub Type", "UOM", "Product Name", "Qty", "Following Person", "Delivery Date", "Status"];
+const TABLE_HEADERS = ["S.No", "Enquiry No", "Enquiry Date", "Customer Name", "Sub Type", "UOM", "Product Name", "Qty", "Requested Mtr", "Following Person", "Delivery Date", "Status"];
 
 // ── Status filter — labelled Pending / Approved / Rejected for the
 // customer, but 'rejected' filters against the real backend value
 // 'declined' (see file header note above). ──
 const STATUS_FILTER_OPTIONS = [
   { value: "", label: "All Statuses" },
+  { value: "maker_review", label: "Awaiting Sales Officer" },
   { value: "pending", label: "Pending" },
   { value: "approved", label: "Approved" },
   { value: "declined", label: "Rejected" },
@@ -105,11 +107,24 @@ const groupFor = (subType) => {
   return partial || CLOTH_GROUPS[CLOTH_GROUPS.length - 1];
 };
 
+// Quantity with the 50 / 100 Pcs split underneath (Dhoti / Uniform Shirting / Uniform Suiting) — same as the Maker's My Orders.
+const SplitQty = ({ total, a50, a100, split }) => (
+  <div style={{ lineHeight: 1.35, whiteSpace: "nowrap" }}>
+    <div style={{ fontWeight: 600 }}>{total}</div>
+    {split && (
+      <div style={{ fontSize: 12, fontWeight: 700, color: "#1D6FE8", whiteSpace: "nowrap" }}>
+        <div>50 Pcs: {a50 || 0}</div>
+        <div>100 Pcs: {a100 || 0}</div>
+      </div>
+    )}
+  </div>
+);
+
 const Badge = ({ text, colorFn }) => {
   const s = colorFn(text || "—");
   return (
     <span style={{ ...s, padding: "3px 11px", borderRadius: 20, fontSize: 12, fontWeight: 600, border: `1px solid ${s.border}`, fontFamily: FONT }}>
-      {(text || "—").charAt(0).toUpperCase() + (text || "—").slice(1)}
+      {text === "maker_review" ? "Awaiting sales officer" : (text || "—").charAt(0).toUpperCase() + (text || "—").slice(1)}
     </span>
   );
 };
@@ -179,9 +194,10 @@ export default function CustomerOrders() {
           // Same roster OrderList.jsx uses to resolve a raw AssignedTo id
           // into a name when the `assignee` relation isn't eager-loaded
           // on the order itself.
-          API.get("/users", { params: { roles: "admin,system_admin,end_user" } }).catch(() => ({ data: [] })),
+          API.get("/users", { params: { roles: "checker,approver,maker" } }).catch(() => ({ data: [] })),
         ]);
-        setOrders(ordRes.data);
+        // Sale Loss orders are internal — the customer never sees them (rows AND tab counts).
+        setOrders((ordRes.data || []).filter((o) => !isSaleLossStatus(o.Status)));
         // This logged-in customer's own record — used both as a Customer
         // Name fallback and as the source of the Contact Person fallback
         // for Following Person below.
@@ -231,6 +247,10 @@ export default function CustomerOrders() {
         uom,
         productName,
         qty: o.Quantity,
+        qty50: Number(o.OrderDetails?.Qty50) || 0,
+        qty100: Number(o.OrderDetails?.Qty100) || 0,
+        isSplit: o.OrderDetails?.Qty50 != null || o.OrderDetails?.Qty100 != null,   // Dhoti / Shirting / Suiting: 50 / 100 pcs cases
+        requestedMtr: o.OrderDetails?.RequestedMtr ?? null,
         followName,
         deliveryDate,
         status: o.Status || "",
@@ -374,7 +394,8 @@ export default function CustomerOrders() {
                   <td style={styles.td}>{r.subType}</td>
                   <td style={styles.td}>{uomLabel(r.uom)}</td>
                   <td style={styles.td}>{r.productName}</td>
-                  <td style={styles.td}>{r.qty}</td>
+                  <td style={styles.td}><SplitQty total={r.qty} a50={r.qty50} a100={r.qty100} split={r.isSplit} /></td>
+                  <td style={styles.td}>{r.requestedMtr != null ? Number(r.requestedMtr).toLocaleString() : "—"}</td>
                   <td style={styles.td}>{r.followName}</td>
                   <td style={styles.td}>{r.deliveryDate}</td>
                   <td style={styles.td}><Badge text={r.status} colorFn={statusColor} /></td>

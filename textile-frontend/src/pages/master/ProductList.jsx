@@ -16,12 +16,12 @@ const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 // same reasoning).
 //
 // Specs and Price have been dropped from this table/export — they
-// aren't relevant at this list level. Sort No and Shade No are pulled
+// aren't relevant at this list level. Short No and Shade No are pulled
 // in instead, matching the columns already shown on the customer-facing
 // Product Catalog page (ProductCatalog.jsx), so both screens describe
 // a product the same way.
 const PRODUCT_EXCEL_COLUMNS = [
-  { key: "sortNo",  header: "Sort No" },
+  { key: "sortNo",  header: "Short No" },
   { key: "shadeNo", header: "Shade No" },
   { key: "name",    header: "Product Name" },
   { key: "type",    header: "Type" },
@@ -33,7 +33,7 @@ const PRODUCT_EXCEL_COLUMNS = [
 const YARN_DEFAULTS  = ["Bundle", "Hank", "Cone"];
 const CLOTH_DEFAULTS = ["Dhoti", "Blouse", ];
 
-// ── Dummy fallbacks for Sort No / Shade No — same source list used on
+// ── Dummy fallbacks for Short No / Shade No — same source list used on
 // the customer Product Catalog page, so a product looks the same way
 // in both places. Real values from the API win whenever they're
 // actually present; these only fill the gap.
@@ -263,7 +263,7 @@ export default function ProductList() {
           <thead>
             <tr style={{ borderBottom:`1px solid ${themeG.border}` }}>
               {[
-                "Sort No",
+                "Short No",
                 subType !== "All" && DHOTI_SUBTYPES.has(subType) ? "Border No" : "Shade No",
                 "Product Name", "Type", "Color", "Qty", "Status", "Actions",
               ].map((h) => (

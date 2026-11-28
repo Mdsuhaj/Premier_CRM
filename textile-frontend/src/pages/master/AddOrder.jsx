@@ -77,9 +77,36 @@ function dummyDescription(product, i) {
   return `SHADING FABRIC ${dummyShadeNo(product, i)}`;
 }
 
+const META_DETAIL_KEYS = ["GroupRef", "EnquiryOrderNo", "EnquiryOrderDate"];
 // Meta keys tucked into OrderDetails alongside the real spec fields —
 // stripped out before treating the rest as an item's saved spec answers.
-const META_DETAIL_KEYS = ["GroupRef", "EnquiryOrderNo", "EnquiryOrderDate"];
+// Total on top; for 50/100-pcs products the split is listed underneath.
+const SplitQty = ({ total, a50, a100, split }) => (
+  <div style={{ lineHeight: 1.35, whiteSpace: "nowrap" }}>
+    <div style={{ fontWeight: 600 }}>{total}</div>
+    {split && (
+      <div style={{ fontSize: 12, fontWeight: 700, color: "#1D6FE8" }}>
+        <div>50 Pcs: {a50 || 0}</div>
+        <div>100 Pcs: {a100 || 0}</div>
+      </div>
+    )}
+  </div>
+);
+
+// Total allocated Mtr for a normal (Blouse) row = Allocated Qty × Mtr per qty — the same total Marketing Review shows
+// (e.g. 12 pcs × 14 Mtr = 168). Falls back to the total the server sent when the typed values can't be read.
+const lineMtrOf = (i) => {
+  const q = parseFloat(String(i.allocQty ?? "").replace(/[^\d.]/g, ""));
+  const m = parseFloat(String(i.allocMtr ?? "").replace(/[^\d.]/g, ""));
+  const t = q > 0 && m > 0 ? q * m : Number(i.allocTotalMtr) || 0;
+  return t > 0 ? String(Math.round(t * 100) / 100) : "";
+};
+
+// Total allocated Mtr for a 50/100 row = 50-pcs cases × Mtr + 100-pcs cases × Mtr.
+const splitMtrOf = (i) => {
+  const t = (Number(i.alloc50) || 0) * (i.mtr50 || 0) + (Number(i.alloc100) || 0) * (i.mtr100 || 0);
+  return t > 0 ? String(Math.round(t * 100) / 100) : "";
+};
 
 function sortNoFor(product) {
   return product?.SortNo || product?.Code || "—";
@@ -115,6 +142,20 @@ function buildOrderDetails(item, groupRef, form) {
   if (item.allocMtr !== "" && item.allocMtr != null) orderDetails.AllocMtr = item.allocMtr;
   else delete orderDetails.AllocMtr;
 
+  // Maker edited the Requested Qty -> keep the split quantities and Requested Mtr in step with it,
+  // so the Checker sees the edited numbers everywhere.
+  if (item.dbId && item.details) {
+    if (item.isSplit) {
+      const q50 = Number(item.qty50) || 0;
+      const q100 = Number(item.qty100) || 0;
+      orderDetails.Qty50 = q50;
+      orderDetails.Qty100 = q100;
+      orderDetails.RequestedMtr = Math.round((q50 * (item.mtr50 || 0) + q100 * (item.mtr100 || 0)) * 100) / 100;
+    } else if (orderDetails.MtrPerQty != null && orderDetails.MtrPerQty !== "") {
+      orderDetails.RequestedMtr = Math.round((Number(item.qty) || 0) * Number(orderDetails.MtrPerQty) * 100) / 100;
+    }
+  }
+
   if (groupRef) orderDetails.GroupRef = groupRef;
   if (form.enquiryOrderNo) orderDetails.EnquiryOrderNo = form.enquiryOrderNo;
   if (form.enquiryOrderDate) orderDetails.EnquiryOrderDate = form.enquiryOrderDate;
@@ -138,6 +179,9 @@ export default function AddOrder() {
   const editId = searchParams.get("editId");
   // 👁️ appends &mode=view — every Edit affordance is hidden.
   const viewOnly = !!(editId && searchParams.get("mode") === "view");
+  // Maker: Edit changes the REQUESTED Qty (that edited qty is what moves on to the Checker).
+  // Checker: Edit changes the Allocated Qty / Allocated Mtr, as before.
+  const makerEdit = role === "maker";
   const isNewOrder = !editId && !fromEnquiry;
 
   const getStoredCat = () => localStorage.getItem("premier_category") || "cloth";
@@ -166,6 +210,9 @@ export default function AddOrder() {
   const [selectedIds, setSelectedIds] = useState([]);
 
   const [customers, setCustomers] = useState([]);
+  // The order's OWN customer (comes with the order itself). Used when the
+  // customer is not in the /customers list, so the box never shows "—".
+  const [orderCustomer, setOrderCustomer] = useState(null);
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -203,15 +250,15 @@ export default function AddOrder() {
             setExistingGroupRef(groupRef);
 
             // ── Allocation data (same sources as OrderList.jsx / Batches.jsx) ──
-            // End User  -> AllocationSummary on GET /orders (they can't read the board)
-            // Admin     -> /allocations/board (real allocation / approval / ERP data)
-            const isEndUserRole = role === "end_user";
+            // Maker  -> AllocationSummary on GET /orders (they can't read the board)
+            // Checker     -> /allocations/board (real allocation / approval / ERP data)
+            const isEndUserRole = role === "maker";
             const allocByOrderId = {};
             let listRows = [];
             try {
               const listParams = isEndUserRole
                 ? { scope: "own", with_allocation: 1 }
-                : role === "admin" ? { scope: "own_and_team" } : {};
+                : role === "checker" ? { scope: "own_and_team" } : {};
               const allRes = await API.get("/orders", { params: listParams });
               listRows = allRes.data || [];
               listRows.forEach((o) => {
@@ -279,7 +326,7 @@ export default function AddOrder() {
                 category: o.Category,
                 subType: o.SubType,
                 productId,
-                productLabel: product ? `${product.Name} (${product.Code})` : `Product #${productId}`,
+                productLabel: product ? `${product.Name}` : `Product #${productId}`,
                 qty: o.Quantity,
                 pricePerUnit: o.PricePerUnit,
                 discount: o.DiscountPct || 0,
@@ -288,16 +335,32 @@ export default function AddOrder() {
                 // Real allocation wins; OrderDetails is only a fallback
                 allocQty: hasReal ? realQty : (rawDetails.AllocQty ?? ""),
                 allocMtr: hasReal ? realMtr : (rawDetails.AllocMtr ?? ""),
+                allocTotalMtr: hasReal ? (Number(a?.totalMtr) || 0) : 0,   // server total (Allocated Qty × Mtr)
                 // Remember the loaded values so we only send changes on save
                 origAllocQty: hasReal ? String(realQty) : "",
                 origAllocMtr: hasReal ? String(realMtr) : "",
                 allocMeta: { cdFlag: a?.cdFlag ? 1 : 0, priceListCode: a?.priceListCode || null },
+                // 50 / 100-pcs split (Dhoti, Uniform Shirting, Uniform Suiting)
+                isSplit: rawDetails.Qty50 != null || rawDetails.Qty100 != null,
+                qty50: Number(rawDetails.Qty50) || 0,
+                qty100: Number(rawDetails.Qty100) || 0,
+                mtr50: Number(rawDetails.Mtr50) || 0,
+                mtr100: Number(rawDetails.Mtr100) || 0,
+                alloc50: hasReal ? (Number(a?.alloc50) || 0) : 0,
+                alloc100: hasReal ? (Number(a?.alloc100) || 0) : 0,
+                origAlloc50: hasReal ? (Number(a?.alloc50) || 0) : 0,
+                origAlloc100: hasReal ? (Number(a?.alloc100) || 0) : 0,
                 details: Object.keys(rawDetails).length ? rawDetails : null,
               };
             });
             setItems(builtItems);
 
             const first = groupRows[0];
+            setOrderCustomer(
+              first.customer
+                ? { Name: first.customer.Name, Code: first.customer.ErpCode || first.customer.Code }
+                : (first.OrderDetails?.CustomerName ? { Name: first.OrderDetails.CustomerName, Code: "" } : null)
+            );
             localStorage.setItem("premier_category", first.Category);
             setTab(first.Category);
             setSubType(first.SubType);
@@ -317,8 +380,13 @@ export default function AddOrder() {
               enquiryOrderNo: first.OrderDetails?.EnquiryOrderNo || first.Code || "",
               enquiryOrderDate: first.OrderDetails?.EnquiryOrderDate || (first.CreatedAt ? first.CreatedAt.substring(0, 10) : ""),
             }));
-          } catch {
-            setError("Failed to load this order.");
+          } catch (err) {
+            console.error("Edit order load failed:", err);
+            setError(
+              err?.response?.data?.message
+                ? `Failed to load this order: ${err.response.data.message}`
+                : `Failed to load this order: ${err?.message || "unknown error"}`
+            );
           }
         } else if (fromEnquiry && prefillProductId) {
           const p = prodRes.data.find((pr) => String(pr.Id) === String(prefillProductId));
@@ -388,7 +456,7 @@ export default function AddOrder() {
       category: tab,
       subType,
       productId: form.productId,
-      productLabel: product ? `${product.Name} (${product.Code})` : `Product #${form.productId}`,
+      productLabel: product ? `${product.Name}` : `Product #${form.productId}`,
       qty: form.qty,
       pricePerUnit: form.pricePerUnit,
       discount: form.itemDiscount || 0,
@@ -507,7 +575,7 @@ export default function AddOrder() {
         category: tab,
         subType: pickerSubType,
         productId: product.Id,
-        productLabel: `${product.Name} (${product.Code})`,
+        productLabel: `${product.Name}`,
         qty,
         pricePerUnit: product.Price || 0,
         discount: 0,
@@ -545,6 +613,14 @@ export default function AddOrder() {
       return;
     }
 
+    if (editId) {
+      const bad = finalItems.find((it) => it.dbId && !(Number(it.qty) >= 1));
+      if (bad) {
+        setError(`Requested Qty must be at least 1 for ${bad.productLabel}. Use Remove to delete the product.`);
+        return;
+      }
+    }
+
     setSaving(true);
     try {
       if (editId) {
@@ -571,13 +647,14 @@ export default function AddOrder() {
           if (item.dbId) {
             await API.put(`/orders/${item.dbId}`, payload);
 
-            // Admin: push a changed Allocated Qty / Mtr to the real allocation
+            // Checker: push a changed Allocated Qty / Mtr to the real allocation
             // (same endpoint Batches.jsx uses), so Marketing Review stays in sync.
             const newQty = Number(item.allocQty) || 0;
             const changed =
               String(item.allocQty ?? "") !== String(item.origAllocQty ?? "") ||
-              String(item.allocMtr ?? "") !== String(item.origAllocMtr ?? "");
-            if (role === "admin" && newQty > 0 && changed) {
+              String(item.allocMtr ?? "") !== String(item.origAllocMtr ?? "") ||
+              (item.isSplit && (Number(item.alloc50) !== Number(item.origAlloc50) || Number(item.alloc100) !== Number(item.origAlloc100)));
+            if (role === "checker" && newQty > 0 && changed) {
               if (newQty > Number(item.qty)) {
                 throw { response: { data: { message: `Allocated Qty (${newQty}) cannot be more than Requested Qty (${item.qty}).` } } };
               }
@@ -588,6 +665,7 @@ export default function AddOrder() {
                   customerId: form.customerId,
                   allocatedQty: newQty,
                   meters: item.allocMtr || "",
+                  ...(item.isSplit ? { alloc50: Number(item.alloc50) || 0, alloc100: Number(item.alloc100) || 0 } : {}),
                   cdFlag: item.allocMeta?.cdFlag ?? 0,
                   priceListCode: item.allocMeta?.priceListCode ?? null,
                 }],
@@ -605,7 +683,7 @@ export default function AddOrder() {
           const orderDetails = buildOrderDetails(item, groupRef, form);
 
           if (fromEnquiry && first) {
-            // O2C Step 4 — only the Marketing Head (system_admin) gives the
+            // O2C Step 4 — only the Marketing Head (approver) gives the
             // final approval; otherwise the order stays "assigned".
             await API.put(`/orders/${fromEnquiry}`, {
               qty: item.qty,
@@ -613,7 +691,7 @@ export default function AddOrder() {
               discount: item.discount || 0,
               deliveryDate: form.deliveryDate || null,
               notes: form.notes || null,
-              status: role === "system_admin" ? "approved" : "assigned",
+              status: role === "approver" ? "approved" : "assigned",
               orderDetails: Object.keys(orderDetails).length ? orderDetails : null,
             });
           } else {
@@ -714,7 +792,7 @@ export default function AddOrder() {
         <div style={{ marginBottom: 20, background: "rgba(91,155,217,0.08)", border: "1px solid rgba(91,155,217,0.25)", borderRadius: 10, padding: "10px 16px", fontSize: 13, color: "#1F5C99", fontWeight: 600 }}>
           {viewOnly
             ? `Viewing order ${form.enquiryOrderNo || `#${editId}`} — read-only.`
-            : `Editing order ${form.enquiryOrderNo || `#${editId}`} — everything below is read-only until you click "Edit" on a row (or on Payment & Delivery), then Update Order.`}
+            : `Editing order ${form.enquiryOrderNo || `#${editId}`} — everything below is read-only until you click "Edit" on a row (or on Delivery Date), then Update Order.`}
         </div>
       )}
 
@@ -739,12 +817,14 @@ export default function AddOrder() {
             </Field>
 
             {(viewOnly || editId) ? (
-              <ReadField label="Customer" value={customers.find(c => String(c.Id) === String(form.customerId)) ? `${customers.find(c => String(c.Id) === String(form.customerId)).Name} (${customers.find(c => String(c.Id) === String(form.customerId)).Code})` : "—"} />
-            ) : (
+              <ReadField label="Customer" value={(() => {
+                const c = customers.find(x => String(x.Id) === String(form.customerId)) || orderCustomer;
+                return c ? `${c.Name}${(c.ErpCode || c.Code) ? ` (${c.ErpCode || c.Code})` : ""}` : "—";
+              })()} />) : (
               <Field label="Customer" required>
                 <Select value={form.customerId} onChange={e => set("customerId", e.target.value)}>
                   <option value="">Select customer…</option>
-                  {customers.map(c => <option key={c.Id} value={c.Id}>{c.Name} ({c.Code})</option>)}
+                  {customers.map(c => <option key={c.Id} value={c.Id}>{c.Name} ({c.ErpCode || c.Code})</option>)}
                 </Select>
               </Field>
             )}
@@ -815,7 +895,7 @@ export default function AddOrder() {
 
             <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
               <div style={{ flex: "1 1 240px", minWidth: 200 }}>
-                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: themeG.textLabel, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>Search Sort No / Description</label>
+                <label style={{ display: "block", fontSize: 11, fontWeight: 700, color: themeG.textLabel, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 }}>Search Short No / Description</label>
                 <input
                   style={{ width: "100%", boxSizing: "border-box", padding: "9px 13px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 13.5, fontFamily: "inherit", color: themeG.textMain, background: themeG.card, outline: "none" }}
                   placeholder="e.g. 1481 or description…"
@@ -843,7 +923,7 @@ export default function AddOrder() {
                   <table style={{ width: "100%", minWidth: 760, borderCollapse: "collapse" }}>
                     <thead>
                       <tr>
-                        {["Sort No", "Shade No", "Product Description", "Type", "UOM", "Colour", "Quantity"].map((h) => (
+                        {["Short No", "Shade No", "Product Description", "Type", "UOM", "Colour", "Quantity"].map((h) => (
                           <th key={h} style={{ textAlign: "left", padding: "10px 14px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#FFFFFF", background: "#1F3A63", borderBottom: `1px solid ${themeG.border}`, position: "sticky", top: 0 }}>{h}</th>
                         ))}
                       </tr>
@@ -893,9 +973,9 @@ export default function AddOrder() {
         )}
 
         {/* ── 3. Products in this order ──
-              Read-only by default. Requested Qty is always the original
-              ordered quantity (never editable here). Click a row's Edit to
-              turn Allocated Qty / Allocated Mtr into inputs for that row only.
+              Read-only by default. Click a row's Edit to turn inputs on for that
+              row only: Maker -> Requested Qty (the edited qty moves to the Checker),
+              Checker -> Allocated Qty / Allocated Mtr.
               Click Done to go back to plain text showing the edited value,
               then Update Order to save. */}
         {items.length > 0 && (
@@ -917,8 +997,8 @@ export default function AddOrder() {
                       </th>
                     )}
                     {(viewOnly
-                      ? ["S.No", "Sort No", "Shade", "Product", "UOM", "Sub-type", "Remarks", "Requested Qty", "Allocated Qty", "Allocated Mtr"]
-                      : ["S.No", "Sort No", "Shade", "Product", "UOM", "Sub-type", "Remarks", "Requested Qty", "Allocated Qty", "Allocated Mtr", "Actions"]
+                      ? ["S.No", "Short No", "Shade", "Product", "UOM", "Sub-type", "Remarks", "Requested Qty", "Allocated Qty", "Allocated Mtr"]
+                      : ["S.No", "Short No", "Shade", "Product", "UOM", "Sub-type", "Remarks", "Requested Qty", "Allocated Qty", "Allocated Mtr", "Actions"]
                     ).map(h => (
                       <th key={h} style={{ textAlign: "center", fontSize: 11, color: "#FFFFFF", background: "#1F3A63", padding: "10px 12px", borderBottom: `2px solid ${themeG.border}`, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700, whiteSpace: "nowrap" }}>{h}</th>
                     ))}
@@ -952,34 +1032,115 @@ export default function AddOrder() {
                         <td style={{ ...tdBase, color: themeG.textSub, textTransform: "capitalize" }}>{i.subType}</td>
                         <td style={{ ...tdBase, color: themeG.textSub }}>{i.remarks || "—"}</td>
 
-                        {/* Requested Qty — original ordered quantity, always read-only */}
+                        {/* Requested Qty — read-only, except for the Maker while the row is in Edit mode */}
                         <td style={tdBase}>
-                          <span style={{ fontWeight: 600, color: themeG.textMain }}>{i.qty}</span>
-                        </td>
-
-                        {/* Allocated Qty — becomes an input while this row is in Edit mode */}
-                        <td style={tdBase}>
-                          {isEditing ? (
-                            <input
-                              type="number"
-                              min={0}
-                              max={i.qty}
-                              value={i.allocQty ?? ""}
-                              onChange={(e) =>
-                                setItems((prev) =>
-                                  prev.map((it) => it.tempId === i.tempId ? { ...it, allocQty: e.target.value } : it)
-                                )
-                              }
-                              style={{ ...editInputStyle, width: 80 }}
-                            />
+                          {isEditing && makerEdit ? (
+                            i.isSplit ? (
+                              <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+                                {[["qty50", "50 Pcs"], ["qty100", "100 Pcs"]].map(([k, label]) => (
+                                  <label key={k} style={{ fontSize: 11, fontWeight: 700, color: "#1D6FE8", display: "flex", flexDirection: "column", gap: 2 }}>
+                                    {label}
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      value={i[k] ?? 0}
+                                      onChange={(e) => {
+                                        const v = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                        setItems((prev) => prev.map((it) => {
+                                          if (it.tempId !== i.tempId) return it;
+                                          const next = { ...it, [k]: v };
+                                          return { ...next, qty: (Number(next.qty50) || 0) + (Number(next.qty100) || 0) };
+                                        }));
+                                      }}
+                                      style={{ ...editInputStyle, width: 60 }}
+                                    />
+                                  </label>
+                                ))}
+                              </div>
+                            ) : (
+                              <input
+                                type="number"
+                                min={1}
+                                value={i.qty ?? ""}
+                                onChange={(e) =>
+                                  setItems((prev) =>
+                                    prev.map((it) => it.tempId === i.tempId ? { ...it, qty: e.target.value === "" ? "" : Math.max(0, parseInt(e.target.value, 10) || 0) } : it)
+                                  )
+                                }
+                                style={{ ...editInputStyle, width: 80 }}
+                              />
+                            )
                           ) : (
-                            <span style={{ color: themeG.textMain }}>{i.allocQty || "—"}</span>
+                            <div style={{ color: themeG.textMain }}>
+                              <SplitQty total={i.qty} a50={i.qty50} a100={i.qty100} split={i.isSplit} />
+                            </div>
                           )}
                         </td>
 
-                        {/* Allocated Mtr — becomes an input while this row is in Edit mode */}
+                        {/* Allocated Qty — 50/100 rows get two inputs while in Edit mode */}
                         <td style={tdBase}>
-                          {isEditing ? (
+                          {isEditing && !makerEdit ? (
+                            i.isSplit ? (
+                              <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+                                {[["alloc50", "50 Pcs", i.qty50], ["alloc100", "100 Pcs", i.qty100]].map(([k, label, max]) => (
+                                  <label key={k} style={{ fontSize: 11, fontWeight: 700, color: "#1D6FE8", display: "flex", flexDirection: "column", gap: 2 }}>
+                                    {label}
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={max}
+                                      value={i[k] ?? 0}
+                                      onChange={(e) => {
+                                        const v = Math.max(0, Math.min(Number(e.target.value) || 0, max));
+                                        setItems((prev) => prev.map((it) => {
+                                          if (it.tempId !== i.tempId) return it;
+                                          const next = { ...it, [k]: v };
+                                          const a50 = Number(next.alloc50) || 0;
+                                          const a100 = Number(next.alloc100) || 0;
+                                          const total = a50 + a100;
+                                          const mtr = a50 * (next.mtr50 || 0) + a100 * (next.mtr100 || 0);
+                                          return {
+                                            ...next,
+                                            allocQty: total ? String(total) : "",
+                                            allocMtr: total && mtr ? String(Math.round((mtr / total) * 10000) / 10000) : it.allocMtr,
+                                          };
+                                        }));
+                                      }}
+                                      style={{ ...editInputStyle, width: 60 }}
+                                    />
+                                  </label>
+                                ))}
+                              </div>
+                            ) : (
+                              <input
+                                type="number"
+                                min={0}
+                                max={i.qty}
+                                value={i.allocQty ?? ""}
+                                onChange={(e) =>
+                                  setItems((prev) =>
+                                    prev.map((it) => it.tempId === i.tempId ? { ...it, allocQty: e.target.value } : it)
+                                  )
+                                }
+                                style={{ ...editInputStyle, width: 80 }}
+                              />
+                            )
+                          ) : i.allocQty ? (
+                            <div style={{ color: themeG.textMain }}>
+                              {i.isSplit
+                                ? <SplitQty total={i.allocQty} a50={i.alloc50} a100={i.alloc100} split />
+                                : <span>{i.allocQty}</span>}
+                            </div>
+                          ) : (
+                            <span style={{ color: themeG.textMain }}>—</span>
+                          )}
+                        </td>
+
+                        {/* Allocated Mtr — for 50/100 rows it is the real total (read-only) */}
+                        <td style={tdBase}>
+                          {i.isSplit ? (
+                            <span style={{ color: themeG.textMain }}>{splitMtrOf(i) || "—"}</span>
+                          ) : isEditing && !makerEdit ? (
                             <input
                               type="text"
                               placeholder="e.g. 5M"
@@ -992,7 +1153,7 @@ export default function AddOrder() {
                               style={{ ...editInputStyle, width: 80 }}
                             />
                           ) : (
-                            <span style={{ color: themeG.textMain }}>{i.allocMtr || "—"}</span>
+                            <span style={{ color: themeG.textMain }}>{lineMtrOf(i) || "—"}</span>
                           )}
                         </td>
 
@@ -1019,9 +1180,9 @@ export default function AddOrder() {
           </div>
         )}
 
-        {/* ── 4. Payment & Delivery — locked until Edit ── */}
+        {/* ── 4. Delivery Date — locked until Edit ── */}
         <div style={card}>
-          <h3 style={{ ...cardTitle }}>Payment & Delivery</h3>
+          <h3 style={{ ...cardTitle }}>Delivery Date</h3>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0,1fr))", gap: "4px 20px", alignItems: "start" }}>
             {editPayment ? (
               <Field label="Expected Delivery Date" required>

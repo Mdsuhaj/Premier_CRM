@@ -7,7 +7,7 @@ import { useTheme } from "../ThemeContext";
 import API from "../services/api";
 import { DonutChart, BarChart, GroupedBarChart, AreaChart } from "../components/charts/MiniCharts";
 
-import logo from '/premier-icon.png'
+import logo from '/premier_icon.png'
 
 const ACTIVE_STATUSES = ["pending", "approved", "processing"];
 
@@ -272,7 +272,7 @@ export default function Dashboard() {
     const role = localStorage.getItem("role");
     if (!role) { navigate("/login"); return; }
     if (role === "customer") { navigate("/customer/dashboard"); return; }
-    if (role === "end_user") { navigate("/end-user/dashboard"); return; }
+    if (role === "maker") { navigate("/end-user/dashboard"); return; }
   }, []);
 
   useEffect(() => {
@@ -366,7 +366,7 @@ export default function Dashboard() {
         {/* <div style={styles.topBar}>
           <div>
             <h1 style={styles.heading}>Dashboard</h1>
-            <p style={styles.headingSub}>Welcome back, {user.name || "Super Admin"}</p>
+            <p style={styles.headingSub}>Welcome back, {user.name || "Admin"}</p>
           </div>
         </div> */}
 

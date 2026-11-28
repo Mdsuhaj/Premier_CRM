@@ -12,7 +12,7 @@ use Illuminate\Support\Str;
 
 class InvoiceController extends Controller
 {
-    /** GET /api/invoices — scoped like Orders (End User: own Taluk, Admin: own District). */
+    /** GET /api/invoices — scoped like Orders (Maker: own Taluk, Checker: own District). */
     public function index(Request $request)
     {
         $caller = $request->user();
@@ -22,14 +22,9 @@ class InvoiceController extends Controller
 
         $query = Invoice::with(['order', 'customer']);
 
-        if ($caller->role === 'end_user') {
+        if ($caller->role === 'maker') {
             $taluks = $this->callerAreas($caller, 'Taluk');
             $customerIds = Customer::whereIn('Taluk', $taluks)->pluck('Id');
-            $query->whereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
-        }
-        if ($caller->role === 'admin') {
-            $districts = $this->callerAreas($caller, 'District');
-            $customerIds = Customer::whereIn('District', $districts)->pluck('Id');
             $query->whereIn('CustomerId', $customerIds->isEmpty() ? [0] : $customerIds);
         }
 
@@ -139,9 +134,9 @@ class InvoiceController extends Controller
     private function authorizeStaff(Request $request): void
     {
         $role = $request->user()->role ?? null;
-        abort_unless(in_array($role, ['admin', 'system_admin', 'super_admin'], true), 403, 'Not permitted.');
+        abort_unless(in_array($role, ['checker', 'approver', 'admin'], true), 403, 'Not permitted.');
         if (!$request->isMethod('get')) {
-            abort_if($role === 'super_admin', 403, 'Super Admin is read-only.');
+            abort_if($role === 'admin', 403, 'Admin is read-only.');
         }
     }
 

@@ -161,7 +161,7 @@ export default function ProductCatalog() {
     if (target && target.scrollTop !== e.target.scrollTop) target.scrollTop = e.target.scrollTop;
   };
 
-  // Secondary filter row: Sort No / Shade search + UOM dropdown.
+  // Secondary filter row: Short No / Shade search + UOM dropdown.
   const [secondaryQuery, setSecondaryQuery] = useState("");
   const [uomFilter, setUomFilter] = useState("Box");
 
@@ -351,7 +351,7 @@ export default function ProductCatalog() {
     return (q ? names.filter((n) => n.toLowerCase().includes(q)) : names).slice(0, 50);
   }, [products, nameQuery]);
 
-  // Sort No / Shade suggestions: the Sort No and Shade values of the rows
+  // Short No / Shade suggestions: the Short No and Shade values of the rows
   // currently loaded (the server already narrows them as you type).
   const sortShadeOptions = useMemo(() => {
     const vals = [];
@@ -569,7 +569,7 @@ export default function ProductCatalog() {
         <table style={S.tableShade}>
           <colgroup>
             <col style={{ width: "6%" }} />   {/* S.No */}
-            <col style={{ width: "10%" }} />  {/* Sort No */}
+            <col style={{ width: "10%" }} />  {/* Short No */}
             <col style={{ width: "11%" }} />  {/* Shade */}
             <col style={{ width: "24%" }} />  {/* Product Name */}
             <col style={{ width: "8%" }} />   {/* UOM */}
@@ -580,7 +580,7 @@ export default function ProductCatalog() {
           <thead>
             <tr>
               <th style={S.thShade}>S.No</th>
-              <th style={S.thShade}>Sort No</th>
+              <th style={S.thShade}>Short No</th>
               <th style={S.thShade}>{shadeOrBorderLabel(activeSubType)}</th>
               <th style={S.thShade}>Product Name</th>
               <th style={S.thShade}>UOM</th>
@@ -653,7 +653,7 @@ export default function ProductCatalog() {
           <thead>
             <tr>
               <th style={S.th}>S.No</th>
-              <th style={S.th}>Sort No</th>
+              <th style={S.th}>Short No</th>
               <th style={S.th}>{shadeOrBorderLabel(activeSubType)}</th>
               <th style={S.th}>Product Name</th>
               <th style={S.th}>UOM</th>
@@ -735,7 +735,7 @@ export default function ProductCatalog() {
           <p style={S.infoTitle}>👤 Customer Information</p>
           <div style={S.infoGrid}>
             <div><p style={S.infoLabel}>Customer Name</p><p style={S.infoValue}>{customer?.Name || user.name || "—"}</p></div>
-            <div><p style={S.infoLabel}>Customer Code</p><p style={S.infoValue}>{customer?.Code || "—"}</p></div>
+            <div><p style={S.infoLabel}>Customer Code</p><p style={S.infoValue}>{customer?.ErpCode || customer?.Code || "—"}</p></div>
             <div><p style={S.infoLabel}>Mobile Number</p><p style={S.infoValue}>{customer?.Phone || "—"}</p></div>
             <div><p style={S.infoLabel}>Area / Region</p><p style={S.infoValue}>{customer?.Taluk ? `${customer.Taluk} — ${customer.District || ""}` : "—"}</p></div>
             <div><p style={S.infoLabel}>Contact Person</p><p style={S.infoValue}>{customer?.ContactPersons?.[0]?.contactName || "—"}</p></div>
@@ -784,7 +784,7 @@ export default function ProductCatalog() {
                 )}
               </div>
               <div style={S.filterCol}>
-                <label style={S.filterLabel}>Search Sort No / Shade</label>
+                <label style={S.filterLabel}>Search Short No / Shade</label>
                 <SuggestInput
                   inputStyle={S.filterInput}
                   menuStyle={S.comboMenu}

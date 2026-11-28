@@ -102,9 +102,9 @@ class BatchController extends Controller
     private function authorizeStaff(Request $request): void
     {
         $role = $request->user()->role ?? null;
-        abort_unless(in_array($role, ['admin', 'system_admin', 'super_admin'], true), 403, 'Not permitted.');
+        abort_unless(in_array($role, ['checker', 'approver', 'admin'], true), 403, 'Not permitted.');
         if ($request->isMethod('post')) {
-            abort_if($role === 'super_admin', 403, 'Super Admin is read-only.');
+            abort_if($role === 'admin', 403, 'Admin is read-only.');
         }
     }
 }

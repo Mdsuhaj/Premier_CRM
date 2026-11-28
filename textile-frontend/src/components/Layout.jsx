@@ -26,10 +26,10 @@ function parseAreaList(raw) {
 
 /**
  * Role hierarchy (4 logins):
- *  - super_admin  : read-only everywhere
- *  - system_admin : full access; approves admin + end_user accounts
- *  - admin        : area-scoped operational access
- *  - end_user     : restricted, area-scoped menu
+ *  - admin  : read-only everywhere
+ *  - approver : full access; approves admin + maker accounts
+ *  - checker        : area-scoped operational access
+ *  - maker     : restricted, area-scoped menu
  *
  * Sidebar changes in this version:
  *  - The old "Master" group is now "Order Details".
@@ -39,22 +39,22 @@ function parseAreaList(raw) {
  *  - The separate top-level "Order Details" link and the "Expired Partials"
  *    link are gone (Expired Partials now lives inside Order Details >
  *    Pending Allocation).
- *  - Super Admin sees the group with just "Today's Orders", so what was
+ *  - Admin sees the group with just "Today's Orders", so what was
  *    visible to them before is unchanged.
  */
 export default function Layout({ children, pageTitle, pageSubtitle }) {
   const location = useLocation();
   const { colors, isDark } = useTheme();
-  const role = localStorage.getItem("role") || "super_admin";
+  const role = localStorage.getItem("role") || "admin";
   const user = JSON.parse(localStorage.getItem("user") || "{}");
   const district = parseAreaList(user.District || localStorage.getItem("District") || "").join(", ");
   const taluk = parseAreaList(user.Taluk || localStorage.getItem("Taluk") || "").join(", ");
   const assignedArea = user.AssignedArea || localStorage.getItem("assignedArea") || district || taluk || "";
 
-  const isSuperAdmin = role === "super_admin";
-  const isSystemAdmin = role === "system_admin";
-  const isAdmin = role === "admin";
-  const isEndUser = role === "end_user";
+  const isSuperAdmin = role === "admin";
+  const isSystemAdmin = role === "approver";
+  const isAdmin = role === "checker";
+  const isEndUser = role === "maker";
 
   // Each group only starts open if the current URL is inside it.
   const [detailsOpen, setDetailsOpen] = useState(
@@ -63,7 +63,7 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
       || location.pathname.startsWith("/master/enquiry")
   );
   const [reportsOpen, setReportsOpen] = useState(() => location.pathname.startsWith("/reports"));
-  // Admin Master — Super Admin only.
+  // Admin Master — Admin only.
   const [adminMasterOpen, setAdminMasterOpen] = useState(() => location.pathname.startsWith("/master/admin-master"));
 
   // Sidebar open/close toggle — persisted across page navigations.
@@ -88,7 +88,16 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
 
         {/* ── Sidebar ── */}
         <div style={{ ...S.sidebar, width: sidebarOpen ? S.sidebar.width : 0, minWidth: sidebarOpen ? S.sidebar.width : 0, padding: sidebarOpen ? S.sidebar.padding : "20px 0px", overflow: sidebarOpen ? "auto" : "hidden", transition: "width 0.25s ease, min-width 0.25s ease, padding 0.25s ease" }}>
-          <div style={S.logoWrap}> <span style={S.logoText}>Premier CRM</span>
+          <div style={S.logoWrap}>
+            <img
+              src={`${import.meta.env.BASE_URL}premier-logo.png`}
+              alt="Premier"
+              style={{
+                width: "100%", maxWidth: 180, height: "auto",
+                background: "#ffffff", borderRadius: 10,
+                padding: "6px 10px", boxSizing: "border-box",
+              }}
+            />
           </div>
 
           {/* {(isAdmin || isEndUser) && (assignedArea || district || taluk) && (
@@ -107,7 +116,7 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
               </div>
             </Link>
 
-            {/* Admin Master — Super Admin only. */}
+            {/* Admin Master — Admin only. */}
             {isSuperAdmin && (
               <div style={S.navGroup}>
                 <div style={S.navGroupHeader} onClick={() => setAdminMasterOpen(!adminMasterOpen)}>
@@ -125,10 +134,10 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
               </div>
             )}
 
-            {/* Everything below is staff-only (hidden for end_user). */}
+            {/* Everything below is staff-only (hidden for maker). */}
             {!isEndUser && (
               <>
-                {/* Marketing Review — hidden for super_admin (still reachable by URL). */}
+                {/* Marketing Review — hidden for admin (still reachable by URL). */}
                 {!isSuperAdmin && (
                   <Link to="/master/batches" style={{ textDecoration: "none" }}>
                     <div style={{ ...S.navItem, ...(isPrefix("/master/batches") ? S.navItemActive : {}) }}>
@@ -141,7 +150,7 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
                 {/* Order Details (was "Master"):
                       Today's Orders -> the Order Details page, today's orders only
                       Order List     -> every order, all dates
-                    Super Admin only gets Today's Orders. */}
+                    Admin only gets Today's Orders. */}
                 <div style={S.navGroup}>
                   <div style={S.navGroupHeader} onClick={() => setDetailsOpen(!detailsOpen)}>
                     <span style={S.navIcon}><LayersIcon /></span>
@@ -152,14 +161,12 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
                     <div style={S.navGroupBody}>
                       <div style={S.navLeafGroup}>
                         <NavLeaf to="/master/sales-order" label="Today's Orders" active={isPrefix("/master/sales-order")} S={S} />
-                        {!isSuperAdmin && (
-                          <NavLeaf
-                            to="/master/orders"
-                            label="Order List"
-                            active={isPrefix("/master/orders") || isPrefix("/master/enquiry")}
-                            S={S}
-                          />
-                        )}
+                        <NavLeaf
+                          to="/master/orders"
+                          label="Order List"
+                          active={isPrefix("/master/orders") || isPrefix("/master/enquiry")}
+                          S={S}
+                        />
                       </div>
                     </div>
                   )}
@@ -174,21 +181,24 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
                 <Link to="/master/claims" style={{ textDecoration: "none" }}>
                   <div style={{ ...S.navItem, ...(isPrefix("/master/claims") ? S.navItemActive : {}) }}>
                     <span style={S.navIcon}><FlagIcon /></span>
-                    <span>Complaints & Claims</span>
+                    <span>Issues & Claims</span>
                   </div>
                 </Link>
               </>
             )}
 
-            <Link to="/master/notifications" style={{ textDecoration: "none" }}>
-              <div style={{ ...S.navItem, ...(isPrefix("/master/notifications") ? S.navItemActive : {}) }}>
-                <span style={S.navIcon}><BellNavIcon /></span>
-                <span>Notifications</span>
-              </div>
-            </Link>
+            {/* Notifications — hidden for admin. */}
+            {!isSuperAdmin && (
+              <Link to="/master/notifications" style={{ textDecoration: "none" }}>
+                <div style={{ ...S.navItem, ...(isPrefix("/master/notifications") ? S.navItemActive : {}) }}>
+                  <span style={S.navIcon}><BellNavIcon /></span>
+                  <span>Notifications</span>
+                </div>
+              </Link>
+            )}
 
             {/* Reports — six report pages behind one collapsible group.
-                Hidden for end_user. */}
+                Hidden for maker. */}
             {!isEndUser && (
               <div style={S.navGroup}>
                 <div style={S.navGroupHeader} onClick={() => setReportsOpen(!reportsOpen)}>
@@ -230,10 +240,10 @@ export default function Layout({ children, pageTitle, pageSubtitle }) {
 
 function roleLabel(role) {
   switch (role) {
-    case "super_admin": return "Super Admin";
-    case "system_admin": return "System Admin";
     case "admin": return "Admin";
-    case "end_user": return "End User";
+    case "approver": return "Approver";
+    case "checker": return "Checker";
+    case "maker": return "Maker";
     default: return role;
   }
 }

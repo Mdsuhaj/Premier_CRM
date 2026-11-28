@@ -84,7 +84,7 @@ const DUMMY_AGEING_ROWS = [
 ];
 
 const AGEING_COLUMNS = [
-  { key: "SNo", header: "S.No" }, { key: "SortNo", header: "Sort No" },
+  { key: "SNo", header: "S.No" }, { key: "SortNo", header: "Short No" },
   { key: "ShadeNo", header: "Shade No" }, { key: "Code", header: "Order No" },
   { key: "ProductType", header: "Product Type" }, { key: "Qty", header: "Qty" },
   { key: "DaysOverdue", header: "Days Overdue" }, { key: "Bucket", header: "Ageing Bucket" },
@@ -129,7 +129,7 @@ export default function AgeingReportPage() {
           out.push({
             customer: r.customerName,
             code: o.code,
-            // Sort No / Shade No are product-level fields — read them
+            // Short No / Shade No are product-level fields — read them
             // off the order's product record, same as ProductCatalog.jsx.
             sortNo: o.product?.Code ?? o.Code ?? "—",
             shadeNo: o.product?.ShadeNo ?? o.ShadeNo ?? "—",
@@ -344,7 +344,7 @@ export default function AgeingReportPage() {
                 <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 900 }}>
                   <thead>
                     <tr>
-                      {["S.No", "Sort No", "Shade", "Enquiry No", "Customer", "Product Type", "Qty", "Days Overdue", "Bucket", "Total", "Action"].map((h) => (
+                      {["S.No", "Short No", "Shade", "Enquiry No", "Customer", "Product Type", "Qty", "Days Overdue", "Bucket", "Total", "Action"].map((h) => (
                         <th key={h} style={th}>{h}</th>
                       ))}
                     </tr>

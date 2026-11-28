@@ -178,7 +178,7 @@ export default function ErpSaleOrders() {
                               <table style={{ ...S.table, background: themeG.card }}>
                                 <thead>
                                   <tr>
-                                    {["ORDERLINE", "FATHERID", "Sort No (SUBCODE01)", "Shade No (SUBCODE08)", "Description", "Qty", "UOM", "Price", "Line ID (RELATEDDEPENDENTID)"].map((h) => (
+                                    {["ORDERLINE", "FATHERID", "Short No (SUBCODE01)", "Shade No (SUBCODE08)", "Description", "Qty", "UOM", "Price", "Line ID (RELATEDDEPENDENTID)"].map((h) => (
                                       <th key={h} style={S.th}>{h}</th>
                                     ))}
                                   </tr>

@@ -1,6 +1,6 @@
 // src/pages/EndUserDashboard.jsx
 //
-// End User (field officer) dashboard. All figures come from /api/dashboard
+// Maker (field officer) dashboard. All figures come from /api/dashboard
 // and /api/complaints, which the backend already scopes to this user's
 // assigned Taluk(s) — so no extra filtering needed here.
 import { useEffect, useState } from "react";
@@ -56,7 +56,7 @@ export default function EndUserDashboard() {
   useEffect(() => {
     const role = localStorage.getItem("role");
     if (!role) { navigate("/login"); return; }
-    if (role !== "end_user") { navigate("/dashboard"); return; }
+    if (role !== "maker") { navigate("/dashboard"); return; }
   }, []);
 
   useEffect(() => {
@@ -184,7 +184,7 @@ export default function EndUserDashboard() {
 {/* 
       <div style={S.topBar}>
         <div>
-          <h1 style={S.heading}>Welcome, {user.name || "End User"}</h1>
+          <h1 style={S.heading}>Welcome, {user.name || "Maker"}</h1>
           <p style={S.headingSub}>Here's what's happening in your area today.</p>
         </div>
       </div> */}

@@ -1,6 +1,6 @@
 // src/pages/master/Allocation.jsx
 //
-// Quantity Allocation (Admin / System Admin).
+// Quantity Allocation (Checker / Approver).
 //
 // Scenario this solves: 5 customers order 200 units of a product each,
 // but only 400 units are actually in stock. Someone has to decide how
@@ -28,9 +28,9 @@ const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 //   1. Product Allocation  — ProductAllocationPanel (below): product-wise /
 //      customer-wise stock allocation (unchanged from before).
 //   2. Employee Allocation — territory assignment, role-dependent:
-//      system_admin edits District/Taluk for Admins & End Users
+//      approver edits District/Taluk for Checkers & Makers
 //      (was pages/status/SystemAdminEmployees.jsx); admin assigns Taluk for
-//      their own End Users (was pages/status/StatusEndUsers.jsx); super_admin
+//      their own Makers (was pages/status/StatusEndUsers.jsx); admin
 //      gets the read-only directory (was pages/status/StatusEmployees.jsx).
 export default function Allocation() {
   const { isDark } = useTheme();
@@ -60,8 +60,8 @@ export default function Allocation() {
       </div>
 
       {topTab === "employee" && (
-        role === "system_admin" ? <AllocationSystemAdmin embedded />
-          : role === "admin" ? <AllocationAdminEndUsers embedded />
+        role === "approver" ? <AllocationSystemAdmin embedded />
+          : role === "checker" ? <AllocationAdminEndUsers embedded />
           : <AllocationEmployeeDirectory embedded />
       )}
     </Layout>

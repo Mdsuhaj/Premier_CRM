@@ -39,11 +39,11 @@ const labelStyle = { display: "block", fontSize: 11, fontWeight: 600, color: "#5
 
 export default function AllocationAdminEndUsers({ embedded = false }) {
   const Wrapper = embedded ? Fragment : Layout;
-  const wrapperProps = embedded ? {} : { pageTitle: "End User Management" };
+  const wrapperProps = embedded ? {} : { pageTitle: "Maker Management" };
   const { isDark } = useTheme();
   const themeG = getG(isDark);
 
-  // Admin's own assigned districts (may be multiple).
+  // Checker's own assigned districts (may be multiple).
   //
   // Login only ever stores the full `user` object in localStorage
   // (localStorage.setItem("user", JSON.stringify(res.data.user))) — it
@@ -51,7 +51,7 @@ export default function AllocationAdminEndUsers({ embedded = false }) {
   // those directly always returned "", which silently broke the Taluk
   // multi-select (it fell back to a plain text input). Pull District from
   // the stored user object instead — that's always fresh from the server,
-  // including after a System Admin reassigns this admin's District(s).
+  // including after an Approver reassigns this admin's District(s).
   const storedUser = (() => {
     try { return JSON.parse(localStorage.getItem("user") || "null"); } catch { return null; }
   })();
@@ -87,7 +87,7 @@ export default function AllocationAdminEndUsers({ embedded = false }) {
   const load = async () => {
     setLoading(true);
     try {
-      const params = { role: "end_user" };
+      const params = { role: "maker" };
       if (filter !== "all") params.status = filter;
       // Backend already scopes admin's results to their own district(s)
       const res = await API.get("/employees", { params });
@@ -180,7 +180,7 @@ export default function AllocationAdminEndUsers({ embedded = false }) {
     }
     setAddLoading(true);
     try {
-      await API.post("/employees", { ...newEndUser, Designation: "end_user" });
+      await API.post("/employees", { ...newEndUser, Designation: "maker" });
       setShowAdd(false);
       setNewEndUser({ Name: "", JoinedAt: "", phone: "", dob: "" });
       setFilter("approved");
@@ -205,7 +205,7 @@ export default function AllocationAdminEndUsers({ embedded = false }) {
         <div style={{ flex: 1 }} />
         <button onClick={() => setShowAdd(true)}
           style={{ padding: "9px 20px", borderRadius: 10, border: "none", background: themeG.accent, color: themeG.card, fontFamily: "inherit", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", gap: 7 }}>
-          <PlusIcon /> Add End User
+          <PlusIcon /> Add Maker
         </button>
       </div>
 
@@ -323,12 +323,12 @@ export default function AllocationAdminEndUsers({ embedded = false }) {
         </div>
       )}
 
-      {/* ── Add End User Modal ── */}
+      {/* ── Add Maker Modal ── */}
       {showAdd && (
         <div style={overlay} onClick={() => setShowAdd(false)}>
           <div style={{ ...modal, width: 420 }} onClick={(e) => e.stopPropagation()}>
             <h3 style={{ fontFamily: "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif", fontSize: 18, margin: "0 0 18px", color: themeG.textMain }}>
-              Add New End User
+              Add New Maker
             </h3>
             <p style={{ fontSize: 12, color: themeG.textSub, margin: "0 0 16px", background: "rgba(91,155,217,0.07)", borderRadius: 8, padding: "8px 12px", border: "1px solid rgba(91,155,217,0.18)" }}>
               This end user will automatically belong to your district{myDistricts.length > 1 ? "s" : ""}
@@ -363,7 +363,7 @@ export default function AllocationAdminEndUsers({ embedded = false }) {
             <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
               <button onClick={handleAdd} disabled={addLoading}
                 style={{ flex: 1, padding: "10px", borderRadius: 9, border: "none", background: themeG.accent, color: themeG.card, cursor: addLoading ? "not-allowed" : "pointer", fontFamily: "inherit", fontSize: 14, fontWeight: 700, opacity: addLoading ? 0.6 : 1 }}>
-                {addLoading ? "Adding…" : "Add End User"}
+                {addLoading ? "Adding…" : "Add Maker"}
               </button>
               <button onClick={() => setShowAdd(false)}
                 style={{ flex: 1, padding: "10px", borderRadius: 9, border: `1px solid ${themeG.border}`, background: themeG.card, color: themeG.textSub, cursor: "pointer", fontFamily: "inherit", fontSize: 14 }}>

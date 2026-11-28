@@ -114,7 +114,7 @@ export default function AvailableStock() {
             });
             const data = (res.data.data || []).filter((r) => r.source === "oracle").map((r, i) => ({
                 "S.No": i + 1,
-                "Sort No": r.sortNo || "—",
+                "Short No": r.sortNo || "—",
                 "Shade": r.shadeNo || "—",
                 "Product Name": r.name,
                 "Available Qty": r.availableQty,
@@ -242,7 +242,7 @@ export default function AvailableStock() {
                 <div style={{ ...S.searchWrap, flex: "0 1 280px" }}>
                     <input
                         style={S.searchInput}
-                        placeholder="Search Sort No / Shade… e.g. 1520 black"
+                        placeholder="Search Short No / Shade… e.g. 1520 black"
                         value={sortShade}
                         onChange={(e) => setSortShade(e.target.value)}
                     />
@@ -266,7 +266,7 @@ export default function AvailableStock() {
                             <thead>
                                 <tr>
                                     <th style={S.thCenter}>S.No</th>
-                                    <th style={S.th}>Sort No</th>
+                                    <th style={S.th}>Short No</th>
                                     <th style={S.th}>Shade</th>
                                     <th style={S.th}>Product Name</th>
                                     <th style={S.thCenter}>Available Qty</th>

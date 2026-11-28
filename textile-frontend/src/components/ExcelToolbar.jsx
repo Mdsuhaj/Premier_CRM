@@ -28,7 +28,7 @@ const downloadBtnStyle = {
   boxShadow: "0 1px 3px rgba(46,107,158,0.25)",
 };
 
-export default function ExcelToolbar({ themeG, rows, columns, filename, reportTitle, onImportRows }) {
+export default function ExcelToolbar({ themeG, rows, columns, filename, reportTitle, onImportRows, hideUpload = false }) {
   const fileInputRef = useRef(null);
   const [importing, setImporting] = useState(false);
   const [notice, setNotice] = useState(null); // { type: 'success'|'error', text }
@@ -73,9 +73,14 @@ export default function ExcelToolbar({ themeG, rows, columns, filename, reportTi
         <button type="button" style={downloadBtnStyle} onClick={handleDownload} title="Download the current list as an Excel file">
           ⬇ Download Excel
         </button>
-        <button type="button" style={{ ...excelBtnStyle, opacity: importing ? 0.6 : 1 }} onClick={handleUploadClick} disabled={importing} title="Upload an Excel file to bulk-add rows">
-          {importing ? "Uploading…" : "⬆ Upload Excel"}
-        </button>
+        {!hideUpload && (
+          <>
+            <button type="button" style={{ ...excelBtnStyle, opacity: importing ? 0.6 : 1 }} onClick={handleUploadClick} disabled={importing} title="Upload an Excel file to bulk-add rows">
+              {importing ? "Uploading…" : "⬆ Upload Excel"}
+            </button>
+            <input ref={fileInputRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={handleFileChange} />
+          </>
+        )}
         <input ref={fileInputRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={handleFileChange} />
       </div>
       {notice && (

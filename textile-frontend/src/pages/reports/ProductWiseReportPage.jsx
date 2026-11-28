@@ -4,7 +4,7 @@
 //   - Product list + Received = live Oracle stock (same source as the
 //     Available Stock page: GET /products/available-stock).
 //   - Allocated = quantity on live orders (pending / approved / processing)
-//     for that exact Sort No + Shade.
+//     for that exact Short No + Shade.
 //   - Pending   = Received - Allocated (never below 0).
 import { useEffect, useMemo, useState } from "react";
 import { useTheme } from "../../ThemeContext";
@@ -20,7 +20,7 @@ import {
 const PRODUCT_TYPES = ["Blouse", "Dhoti", "Uniform Shirting", "Uniform Suiting"];
 
 const PRODUCT_WISE_COLUMNS = [
-  { key: "SNo", header: "S.No" }, { key: "SortNo", header: "Sort No" },
+  { key: "SNo", header: "S.No" }, { key: "SortNo", header: "Short No" },
   { key: "ShadeNo", header: "Shade" },
   { key: "Name", header: "Product Name" }, { key: "Type", header: "Type" },
   { key: "Received", header: "Received" }, { key: "Allocated", header: "Allocated" },
@@ -101,7 +101,7 @@ export default function ProductWiseReportPage() {
     [orders, monthFilter]
   );
 
-  // Live-order quantity per Sort No + Shade.
+  // Live-order quantity per Short No + Shade.
   const allocatedByKey = useMemo(() => {
     const map = {};
     monthOrders.forEach((o) => {
@@ -258,7 +258,7 @@ export default function ProductWiseReportPage() {
           <div style={{ overflow: "auto", maxHeight: 460 }}>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
               <thead>
-                <tr>{["S.No", "Sort No", "Shade", "Product Name", "Type", "Received", "Allocated", "Pending"].map((h) => <th key={h} style={th}>{h}</th>)}</tr>
+                <tr>{["S.No", "Short No", "Shade", "Product Name", "Type", "Received", "Allocated", "Pending"].map((h) => <th key={h} style={th}>{h}</th>)}</tr>
               </thead>
               <tbody>
                 {rows.map((r, i) => (

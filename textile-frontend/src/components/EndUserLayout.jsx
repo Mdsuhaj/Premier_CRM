@@ -1,8 +1,8 @@
 // src/components/EndUserLayout.jsx
 //
-// Dedicated layout for the "end_user" role (area/taluk-scoped field
+// Dedicated layout for the "maker" role (area/taluk-scoped field
 // officer). Mirrors CustomerLayout's small, focused sidebar rather than
-// the full admin Layout — an end_user doesn't manage system-wide master
+// the full admin Layout — a maker doesn't manage system-wide master
 // data, so they don't need that whole menu tree.
 //
 // Nav:
@@ -35,13 +35,24 @@
 // Submit") which lands it as a pending enquiry (Order Enquired), then
 // track it in My Orders — alongside every order placed by their
 // customers, in Customer Orders.
-import { useState } from "react";
+
+// import { useEffect, useState } from "react";
+// import { Link, useLocation, useSearchParams } from "react-router-dom";
+// import Header from "./Header";
+// import API from "../services/api";
+// import { useTheme } from "../ThemeContext";
+
+import { useEffect, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import Header from "./Header";
 import Footer from "./Footer";
+import API from "../services/api";
 import { useTheme } from "../ThemeContext";
 
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+
+// Red number shown on the sidebar for customer orders still waiting for this maker's approval.
+const RED_BADGE = { minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "#E5484D", color: "#fff", fontSize: 11, fontWeight: 700, display: "inline-flex", alignItems: "center", justifyContent: "center", marginLeft: 8, boxSizing: "border-box" };
 
 export default function EndUserLayout({ children, pageTitle }) {
   const { colors, isDark } = useTheme();
@@ -49,6 +60,21 @@ export default function EndUserLayout({ children, pageTitle }) {
   const [searchParams] = useSearchParams();
   const user = JSON.parse(localStorage.getItem("user") || "{}");
   const taluks = readTaluks();
+
+  // Customer orders waiting for THIS maker's review -> red number on the sidebar until they are approved.
+  const [waitingCustomerOrders, setWaitingCustomerOrders] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      API.get("/customer-orders/count")
+        .then((r) => { if (alive) setWaitingCustomerOrders(Number(r.data?.count) || 0); })
+        .catch(() => { });
+    };
+    load();
+    const t = setInterval(load, 30000);                       // new customer orders show up on their own
+    window.addEventListener("customer-orders-changed", load); // and the number drops right after an approval
+    return () => { alive = false; clearInterval(t); window.removeEventListener("customer-orders-changed", load); };
+  }, [location.pathname, location.search]);
 
   const isDashboard = location.pathname === "/end-user/dashboard";
   const isNewOrder = location.pathname === "/master/orders/add";
@@ -89,14 +115,22 @@ export default function EndUserLayout({ children, pageTitle }) {
 
       <div style={S.body}>
 
-        {/* ── Sidebar (end_user / area-scoped) ── */}
+        {/* ── Sidebar (maker / area-scoped) ── */}
         <div style={{ ...S.sidebar, width: sidebarOpen ? S.sidebar.width : 0, minWidth: sidebarOpen ? S.sidebar.width : 0, padding: sidebarOpen ? S.sidebar.padding : "20px 0px", overflow: sidebarOpen ? "auto" : "hidden", transition: "width 0.25s ease, min-width 0.25s ease, padding 0.25s ease" }}>
           <div style={S.logoWrap}>
-            <span style={S.logoText}>Premier CRM</span>
+            <img
+              src={`${import.meta.env.BASE_URL}premier-logo.png`}
+              alt="Premier"
+              style={{
+                width: "100%", maxWidth: 180, height: "auto",
+                background: "#ffffff", borderRadius: 10,
+                padding: "6px 10px", boxSizing: "border-box",
+              }}
+            />
           </div>
 
           {/* <div style={S.welcomeBadge}>
-             {user.name || user.email || "End User"}
+             {user.name || user.email || "Maker"}
           </div> */}
 
           {/* {taluks.length > 0 && (
@@ -139,13 +173,14 @@ export default function EndUserLayout({ children, pageTitle }) {
               <div style={S.navGroupHeader} onClick={() => setEnquiryOpen(!enquiryOpen)}>
                 <span style={S.navIcon}><OrdersIcon /></span>
                 <span style={S.navGroupLabel}>Enquiry Order</span>
+                {!enquiryOpen && waitingCustomerOrders > 0 && <span style={RED_BADGE}>{waitingCustomerOrders}</span>}
                 <span style={{ ...S.chevron, transform: enquiryOpen ? "rotate(90deg)" : "rotate(0deg)" }}><ChevronIcon /></span>
               </div>
               {enquiryOpen && (
                 <div style={S.navGroupBody}>
                   <NavLeaf to="/end-user/drafts" label="Drafts" active={isDrafts} S={S} />
                   <NavLeaf to="/master/orders" label="My Orders" active={isMyOrders} S={S} />
-                  <NavLeaf to="/master/orders?tab=customer" label="Customer Orders" active={isCustomerOrders} S={S} />
+                  <NavLeaf to="/master/orders?tab=customer" label="Customer Orders" active={isCustomerOrders} S={S} badge={waitingCustomerOrders} />
                 </div>
               )}
             </div>
@@ -160,14 +195,14 @@ export default function EndUserLayout({ children, pageTitle }) {
             <Link to="/end-user/complaints" style={{ textDecoration: "none" }}>
               <div style={{ ...S.navItem, ...(isComplaints ? S.navItemActive : {}) }}>
                 <span style={S.navIcon}><ChartIcon /></span>
-                <span>Complaints & Claims</span>
+                <span>Issues & Claims</span>
               </div>
             </Link>
           </nav>
 
-          <div style={S.sidebarFooterNote}>
-            Need help? Contact your District Admin.
-          </div>
+          {/* <div style={S.sidebarFooterNote}>
+            Need help? Contact your District Checker.
+          </div> */}
         </div>
 
         {/* ── Right: Header + Scrollable Content + Footer ── */}
@@ -318,11 +353,12 @@ function buildStyles(colors, isDark) {
   };
 }
 
-function NavLeaf({ to, label, active, S }) {
+function NavLeaf({ to, label, active, S, badge = 0 }) {
   return (
     <Link to={to} style={{ textDecoration: "none" }}>
-      <div style={{ ...S.navLeafItem, ...(active ? S.navLeafActive : {}) }}>
-        {label}
+      <div style={{ ...S.navLeafItem, ...(active ? S.navLeafActive : {}), ...(badge > 0 ? { display: "flex", alignItems: "center", justifyContent: "space-between" } : {}) }}>
+        <span>{label}</span>
+        {badge > 0 && <span style={RED_BADGE}>{badge}</span>}
       </div>
     </Link>
   );

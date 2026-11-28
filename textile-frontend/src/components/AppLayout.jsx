@@ -1,7 +1,7 @@
 // src/components/AppLayout.jsx
 //
 // Some pages (Order List, Add Order) are shared between staff roles
-// (super_admin/system_admin/admin) and end_user, but each role should see
+// (admin/approver/admin) and maker, but each role should see
 // a different sidebar shell around the same content. This picks the right
 // one based on the logged-in role, so those pages don't need to duplicate
 // themselves.
@@ -11,7 +11,7 @@ import EndUserLayout from "./EndUserLayout";
 export default function AppLayout({ children, ...props }) {
   const role = localStorage.getItem("role");
 
-  if (role === "end_user") {
+  if (role === "maker") {
     return <EndUserLayout pageTitle={props.pageTitle}>{children}</EndUserLayout>;
   }
 

@@ -30,7 +30,7 @@ export default function CreditLimit() {
   const { isDark } = useTheme();
   const themeG = getG(isDark);
   const role = localStorage.getItem("role") || "";
-  const canAct = ["admin", "system_admin"].includes(role);
+  const canAct = ["checker", "approver"].includes(role);
   const S = buildStyles(themeG);
 
   const [rows, setRows] = useState([]);

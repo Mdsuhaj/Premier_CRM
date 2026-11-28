@@ -17,31 +17,95 @@ use Illuminate\Validation\Rule;
  * This is deliberately independent of EmployeeController/employee_mst
  * (which drives the District/Taluk approval workflow). Admin Master
  * creates a login directly — role + password + active/inactive — with
- * no approval step, for the roles Super Admin is allowed to provision:
- * end_user, customer, admin, system_admin.
+ * no approval step, for the roles Admin is allowed to provision:
+ * maker, customer, admin, approver.
  *
  * A `customer` login ALSO gets a linked row in the Customers table
  * (Customers.UserId = users.id). The order/enquiry flow looks the
  * customer up by that link, so without it a customer cannot submit
  * an enquiry ("No customer profile is linked to this account").
  *
- * Only super_admin may call these endpoints.
+ * Only admin may call these endpoints.
  */
 class UserController extends Controller
 {
     /** Roles Admin Master is allowed to manage. */
-    private const MANAGEABLE_ROLES = ['end_user', 'customer', 'admin', 'system_admin'];
+    private const MANAGEABLE_ROLES = ['maker', 'customer', 'checker', 'approver'];
 
     private function ensureSuperAdmin(Request $request)
     {
         $caller = $request->user();
-        if (!$caller || $caller->role !== 'super_admin') {
-            return response()->json(['message' => 'Only Super Admin can manage accounts here.'], 403);
+        if (!$caller || $caller->role !== 'admin') {
+            return response()->json(['message' => 'Only Admin can manage accounts here.'], 403);
         }
         return null;
     }
 
-    /** GET /api/accounts — list end_user / customer / admin / system_admin logins */
+    /** ['BOM','bng'] -> "BOM,BNG"; any "ALL" -> "ALL"; empty -> null */
+    private function normalizeAreaCodes($codes): ?string
+    {
+        if (!is_array($codes)) {
+            return null;
+        }
+        $codes = array_values(array_unique(array_filter(array_map(
+            fn($c) => strtoupper(trim((string) $c)),
+            $codes
+        ))));
+        if (in_array('ALL', $codes, true)) {
+            return 'ALL';
+        }
+        return $codes ? implode(',', $codes) : null;
+    }
+
+    /**
+     * A customer login's ERP area code is kept in users.AreaCodes (saved when the admin picks the ERP customer).
+     * Customers created before that are filled in here the first time they are listed / opened:
+     * Customers.OracleId -> Oracle ORDERPARTNER.AREACODE, then saved. If Oracle is unreachable they stay blank
+     * and are tried again next time.
+     */
+    private function fillCustomerAreaCodes($users): void
+    {
+        $missing = collect($users)->filter(fn($u) => $u->role === 'customer' && trim((string) $u->AreaCodes) === '');
+        if ($missing->isEmpty()) {
+            return;
+        }
+
+        $oracleIdByUser = Customer::whereIn('UserId', $missing->pluck('id')->all())
+            ->whereNotNull('OracleId')->pluck('OracleId', 'UserId');
+        $ids = $oracleIdByUser->map(fn($v) => trim((string) $v))->filter()->unique()->values()->all();
+        if (empty($ids)) {
+            return;
+        }
+
+        try {
+            $rows = DB::connection('oracle')->table('ORDERPARTNER')
+                ->select('ORDERBUSINESSPARTNERNUMBERID', 'AREACODE')
+                ->whereIn('ORDERBUSINESSPARTNERNUMBERID', $ids)
+                ->where('CUSTOMERSUPPLIERTYPE', '1')
+                ->where('ORDERCATEGORYCODE', 'DOM')
+                ->whereNotNull('AREACODE')
+                ->get();
+        } catch (\Throwable $e) {
+            return;
+        }
+
+        $areaByPartner = [];
+        foreach ($rows as $r) {
+            $r = array_change_key_case((array) $r, CASE_UPPER);
+            $areaByPartner[trim((string) $r['ORDERBUSINESSPARTNERNUMBERID'])] =
+                strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) $r['AREACODE']));
+        }
+
+        foreach ($missing as $u) {
+            $code = $areaByPartner[trim((string) ($oracleIdByUser[$u->id] ?? ''))] ?? '';
+            if ($code !== '') {
+                DB::table('users')->where('id', $u->id)->update(['AreaCodes' => $code]);
+                $u->AreaCodes = $code;
+            }
+        }
+    }
+
+    /** GET /api/accounts — list maker / customer / admin / approver logins */
     public function index(Request $request)
     {
         if ($deny = $this->ensureSuperAdmin($request))
@@ -71,7 +135,10 @@ class UserController extends Controller
             });
         }
 
-        return response()->json($query->orderByDesc('id')->get());
+        $users = $query->orderByDesc('id')->get();
+        $this->fillCustomerAreaCodes($users);   // customers created before the area code was stored
+
+        return response()->json($users);
     }
 
     /** GET /api/accounts/{id} */
@@ -84,7 +151,16 @@ class UserController extends Controller
         if (!$user) {
             return response()->json(['message' => 'Account not found'], 404);
         }
-        return response()->json($user);
+        $this->fillCustomerAreaCodes([$user]);
+
+        // The edit page also needs the customer's ERP code (it lives on the Customers row, not on users).
+        $payload = $user->toArray();
+        if ($user->role === 'customer') {
+            $payload['oracleId'] = trim((string) Customer::where('UserId', $user->id)->value('OracleId'));
+            // customerCode = ORDERPARTNER.CUSTOMERSUPPLIERCODE — what the edit page shows (oracleId stays the key).
+            $payload['customerCode'] = \App\Services\CustomerCodeResolver::forOracleId($payload['oracleId']);
+        }
+        return response()->json($payload);
     }
 
     /** POST /api/accounts */
@@ -99,10 +175,18 @@ class UserController extends Controller
             'designation' => 'required|string|max:255',
             'state' => 'nullable|string|max:100',
             'district' => 'nullable|string|max:100',
+            'areaCodes' => 'nullable|array',
+            'areaCodes.*' => 'string|max:20',
             'role' => ['required', Rule::in(self::MANAGEABLE_ROLES)],
             'password' => 'required|string|min:4|confirmed',
             'active' => 'required|boolean',
             'oracleId' => 'nullable|string|max:50',
+            'customerInfo' => 'nullable|array',
+            'customerInfo.district' => 'nullable|string|max:100',
+            'customerInfo.town' => 'nullable|string|max:100',
+            'customerInfo.phone' => 'nullable|string|max:50',
+            'customerInfo.email' => 'nullable|string|max:150',
+            'customerInfo.areaCode' => 'nullable|string|max:20',
         ]);
 
         if ($validator->fails()) {
@@ -110,10 +194,12 @@ class UserController extends Controller
         }
         $data = $validator->validated();
 
-        // A customer login is useless without a Customers row (the order flow
-        // looks it up by UserId), and that row needs a district.
-        if ($data['role'] === 'customer' && empty($data['district'])) {
-            return response()->json(['message' => 'District is required for a customer account.'], 422);
+        if ($data['role'] === 'maker' && $this->normalizeAreaCodes($data['areaCodes'] ?? null) === null) {
+            return response()->json(['message' => 'Select at least one area code (or All) for a maker.'], 422);
+        }
+
+        if ($data['role'] === 'customer' && trim((string) ($data['oracleId'] ?? '')) === '') {
+            return response()->json(['message' => 'Pick the customer from the list so the ERP customer code is filled in.'], 422);
         }
 
         // User + (for customers) the linked Customers row are created together,
@@ -127,11 +213,15 @@ class UserController extends Controller
             $user->Designation = $data['designation'];
             $user->State = $data['state'] ?? null;
             $user->District = $data['district'] ?? null;
+            // Maker: the area codes picked in Admin Master.  Customer: the customer's own ERP area code.
+            $user->AreaCodes = $data['role'] === 'customer'
+                ? (strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string) ($data['customerInfo']['areaCode'] ?? ''))) ?: null)
+                : $this->normalizeAreaCodes($data['areaCodes'] ?? null);
             $user->Status = $data['active'] ? 'active' : 'inactive';
             $user->save();
 
             if ($user->role === 'customer') {
-                $this->createCustomerProfile($user, $request->user()->id, $data['oracleId'] ?? null);
+                $this->createCustomerProfile($user, $request->user()->id, $data['oracleId'] ?? null, $data['customerInfo'] ?? []);
             }
 
             return $user;
@@ -157,11 +247,19 @@ class UserController extends Controller
             'designation' => 'sometimes|required|string|max:255',
             'state' => 'nullable|string|max:100',
             'district' => 'nullable|string|max:100',
+            'areaCodes' => 'nullable|array',
+            'areaCodes.*' => 'string|max:20',
             'role' => ['sometimes', 'required', Rule::in(self::MANAGEABLE_ROLES)],
             // Password is optional on edit — leave blank to keep the current one.
             'password' => 'nullable|string|min:4|confirmed',
             'active' => 'sometimes|required|boolean',
             'oracleId' => 'nullable|string|max:50',
+            'customerInfo' => 'nullable|array',
+            'customerInfo.district' => 'nullable|string|max:100',
+            'customerInfo.town' => 'nullable|string|max:100',
+            'customerInfo.phone' => 'nullable|string|max:50',
+            'customerInfo.email' => 'nullable|string|max:150',
+            'customerInfo.areaCode' => 'nullable|string|max:20',
         ]);
 
         if ($validator->fails()) {
@@ -179,15 +277,16 @@ class UserController extends Controller
             $user->State = $data['state'];
         if (array_key_exists('district', $data))
             $user->District = $data['district'];
+        if (array_key_exists('areaCodes', $data))
+            $user->AreaCodes = $this->normalizeAreaCodes($data['areaCodes']);
         if (array_key_exists('role', $data))
             $user->role = $data['role'];
         if (array_key_exists('active', $data))
             $user->Status = $data['active'] ? 'active' : 'inactive';
         if (!empty($data['password']))
             $user->password = $data['password'];
-
-        if ($user->role === 'customer' && empty($user->District)) {
-            return response()->json(['message' => 'District is required for a customer account.'], 422);
+        if ($user->role === 'maker' && empty($user->AreaCodes)) {
+            return response()->json(['message' => 'Select at least one area code (or All) for a maker.'], 422);
         }
 
         DB::transaction(function () use ($user, $request, $data) {
@@ -198,15 +297,18 @@ class UserController extends Controller
             if ($user->role === 'customer') {
                 $customer = Customer::where('UserId', $user->id)->first();
                 if (!$customer) {
-                    $this->createCustomerProfile($user, $request->user()->id, $data['oracleId'] ?? null);
+                    $this->createCustomerProfile($user, $request->user()->id, $data['oracleId'] ?? null, $data['customerInfo'] ?? []);
                 } else {
                     $upd = [
                         'Name' => $user->name,
-                        'District' => (string) ($user->District[0] ?? ''),
                         'Status' => $user->Status === 'active' ? 'approved' : 'pending',
                     ];
                     if (!empty($data['oracleId'])) {
                         $upd['OracleId'] = trim($data['oracleId']);
+                    }
+                    if (!empty($data['customerInfo']['district'])) {
+                        $upd['District'] = $data['customerInfo']['district'];
+                        $upd['Taluk'] = ($data['customerInfo']['town'] ?? '') ?: $data['customerInfo']['district'];
                     }
                     $customer->update($upd);
                 }
@@ -265,23 +367,23 @@ class UserController extends Controller
      * the taluk and the phone is a placeholder — Marketing can edit both later
      * on the customer's own page.
      */
-    private function createCustomerProfile(User $user, int $createdBy, ?string $oracleId = null): Customer
+    private function createCustomerProfile(User $user, int $createdBy, ?string $oracleId = null, array $info = []): Customer
     {
         $last = Customer::orderByDesc('Id')->first();
         $next = $last ? ((int) Str::after($last->Code, 'CUST-')) + 1 : 1;
 
-        $district = (string) ($user->District[0] ?? '');
+        $district = (string) (($info['district'] ?? '') ?: ($user->District[0] ?? ''));
         $oracleId = trim((string) $oracleId) !== '' ? trim($oracleId) : $this->findOracleId($user->name);
 
         return Customer::create([
             'Code' => 'CUST-' . str_pad($next, 3, '0', STR_PAD_LEFT),
             'UserId' => $user->id,
             'Name' => $user->name,
-            'Phone' => '-',
-            'Email' => null,
+            'Phone' => ($info['phone'] ?? '') ?: '-',
+            'Email' => ($info['email'] ?? '') ?: null,
             'Type' => 'retail',
             'District' => $district,
-            'Taluk' => $district,
+            'Taluk' => ($info['town'] ?? '') ?: $district,
             'Outstanding' => 0,
             'OracleId' => $oracleId,
             'Status' => $user->Status === 'active' ? 'approved' : 'pending',

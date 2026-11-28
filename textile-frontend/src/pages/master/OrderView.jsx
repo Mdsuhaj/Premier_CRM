@@ -175,7 +175,7 @@ export default function OrderView() {
   };
 
   const role = localStorage.getItem("role") || "";
-  const canManageDue = ["admin", "system_admin", "super_admin", "end_user"].includes(role);
+  const canManageDue = ["checker", "approver", "admin", "maker"].includes(role);
 
   const [dueEditing, setDueEditing] = useState(false);
   const [dueDate, setDueDate] = useState("");
@@ -279,8 +279,8 @@ export default function OrderView() {
           <h3 style={cardTitle}>{isGroup ? "Order Details (selected product)" : "Order Details"}</h3>
 
           <ReadRow label="Order Code" value={order.Code} />
-          <ReadRow label="Customer" value={order.customer ? `${order.customer.Name} (${order.customer.Code})` : "—"} />
-          <ReadRow label="Product" value={order.product ? `${order.product.Name} (${order.product.Code})` : "—"} />
+          <ReadRow label="Customer" value={order.customer ? `${order.customer.Name} (${order.customer.ErpCode || order.customer.Code})` : "—"} />
+          <ReadRow label="Product" value={order.product ? `${order.product.Name}` : "—"} />
           <ReadRow label="Category" value={order.Category === "cloth" ? "👘 Cloth" : "🧵 Yarn"} />
           <ReadRow label="Sub-type" value={order.SubType} />
 
