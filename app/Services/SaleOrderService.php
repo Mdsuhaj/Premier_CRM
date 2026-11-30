@@ -257,6 +257,10 @@ class SaleOrderService
         }
 
         $headerUpdate = ['IMPLASTUPDATEDATETIME' => $now];
+        $area = trim((string) ($order->AreaCode ?? ''));
+        if ($area !== '' && $area !== 'NA') {
+            $headerUpdate['AREACODE'] = $area;
+        }   
         if (!empty($details['PaymentMethod'])) {
             $update['PAYMENTMETHODCODE'] = (string) $details['PaymentMethod'];
             $headerUpdate['PAYMENTMETHODCODE'] = (string) $details['PaymentMethod'];
@@ -509,6 +513,11 @@ class SaleOrderService
         // Payment method picked by the Maker (e.g. 041) instead of the config default 109.
         if (!empty($d['PaymentMethod'])) {
             $cols['PAYMENTMETHODCODE'] = (string) $d['PaymentMethod'];
+        }
+        // Area code picked on Product Selection (saved on Orders.AreaCode) .
+        $area = trim((string) ($order->AreaCode ?? ''));
+        if ($area !== '' && $area !== 'NA') {
+            $cols['AREACODE'] = $area;
         }
         return $cols;
     }
