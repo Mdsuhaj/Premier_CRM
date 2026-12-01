@@ -153,7 +153,8 @@ class ProductController extends Controller
 
             // Product Name dropdown ("A|B" = either name; the words of one name may be in any order).
             $nameTerms = trim((string) $request->query('name_terms', ''));
-            $this->applyNameTerms($base, $nameTerms);
+            $nameExclude = (bool) $request->query('name_exclude', 0);
+            $this->applyNameTerms($base, $nameTerms, $nameExclude);
 
             $base->select(
                 'p.ABSUNIQUEID as id',
@@ -168,7 +169,7 @@ class ProductController extends Controller
 
             // Total count, cached 5 min per filter combo so paging clicks stay fast.
             $total = Cache::remember(
-                'oracle_products_total_' . md5(json_encode([$type, $search, $sortShade, 'itype4', 'fd1', $nameTerms])),
+                'oracle_products_total_' . md5(json_encode([$type, $search, $sortShade, 'itype4', 'fd1', $nameTerms, $nameExclude])),
                 300,
                 fn() => DB::connection('oracle')
                     ->table(DB::raw('(' . $base->toSql() . ') cnt'))
@@ -228,11 +229,25 @@ class ProductController extends Controller
         return response()->json($query->orderByDesc('Id')->get());
     }
 
-    /** Product Name dropdown filter. "A|B" = either name; the words of one name may be in any order. */
-    private function applyNameTerms($query, string $nameTerms): void
+    /** Product Name dropdown filter. "A|B" = either name; the words of one name may be in any order.
+     *  $exclude = true → the opposite: keep only products matching NONE of the names ("Regular"). */
+    private function applyNameTerms($query, string $nameTerms, bool $exclude = false): void
     {
         $alts = array_values(array_filter(array_map('trim', explode('|', $nameTerms)), fn($a) => $a !== ''));
         if (empty($alts)) {
+            return;
+        }
+        if ($exclude) {
+            foreach ($alts as $alt) {
+                $toks = preg_split('/\s+/', $alt, -1, PREG_SPLIT_NO_EMPTY);
+                $conds = [];
+                $binds = [];
+                foreach ($toks as $tok) {
+                    $conds[] = "UPPER(NVL(f.SHORTDESCRIPTION, ' ')) LIKE ?";
+                    $binds[] = '%' . strtoupper($tok) . '%';
+                }
+                $query->whereRaw('NOT (' . implode(' AND ', $conds) . ')', $binds);
+            }
             return;
         }
         $query->where(function ($q) use ($alts) {
@@ -291,7 +306,7 @@ class ProductController extends Controller
         if ($code === 'BLW') {
             $base->whereRaw('TRIM(f.SUBCODE01) IN (?, ?, ?, ?)', self::BLOUSE_SORT_WHITELIST);
         }
-        $this->applyNameTerms($base, trim((string) $request->query('name_terms', '')));
+        $this->applyNameTerms($base, trim((string) $request->query('name_terms', '')), (bool) $request->query('name_exclude', 0));
         foreach (preg_split('/\s+/', trim((string) $request->query('search', '')), -1, PREG_SPLIT_NO_EMPTY) as $tok) {
             $base->whereRaw('UPPER(f.SHORTDESCRIPTION) LIKE ?', ['%' . strtoupper($tok) . '%']);
         }

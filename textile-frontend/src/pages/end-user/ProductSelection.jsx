@@ -146,6 +146,8 @@ const PRODUCT_NAME_OPTIONS = {
     { label: "Ruby", terms: ["Ruby"] },
     { label: "Pratishta", terms: ["Pratishta", "Pratista"] },
     { label: "Top Star", terms: ["Top Star"] },
+    // Regular = every Blouse product EXCEPT Ruby / Pratishta / Top Star
+    { label: "Regular", terms: ["Ruby", "Pratishta", "Pratista", "Top Star"], exclude: true },
   ],
   "Dhoti": [
     { label: "Chakravarthy", terms: ["Chakravarthy"], group: "Dhoti" },
@@ -534,6 +536,7 @@ export default function ProductSelection({ customerMode = false }) {
         source: "oracle",
         type: activeSubType,
         name_terms: nameSel ? nameSel.terms.join("|") : "",
+        name_exclude: nameSel?.exclude ? 1 : 0,
         search: debouncedName,
         sort_shade: debouncedSecondary,
         page,
@@ -561,7 +564,7 @@ export default function ProductSelection({ customerMode = false }) {
     if (!customerId || activeSubType === "Others") { setFilterOpts({ shades: [], sortNos: [] }); return; }
     const ctrl = new AbortController();
     API.get("/product-filter-options", {
-      params: { type: activeSubType, name_terms: nameSel ? nameSel.terms.join("|") : "", search: debouncedName },
+      params: { type: activeSubType, name_terms: nameSel ? nameSel.terms.join("|") : "", name_exclude: nameSel?.exclude ? 1 : 0, search: debouncedName },
       signal: ctrl.signal,
     })
       .then((res) => setFilterOpts({ shades: res.data.shades || [], sortNos: res.data.sort_nos || [] }))
