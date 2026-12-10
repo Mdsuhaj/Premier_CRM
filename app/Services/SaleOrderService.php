@@ -102,8 +102,10 @@ class SaleOrderService
             $now = now();
             $today = $now->copy()->startOfDay();
             $due = $order->DeliveryDate ? Carbon::parse($order->DeliveryDate)->startOfDay() : $today;
-            $cust = $this->erpCustomerCode($customer);
-            $deliveryPoint = $this->deliveryPoint($customer);
+            // Customer code the Maker picked (Orders.OrderDetails.CustomerCode); main code if none.
+            $pickedCode = $this->pickedCustomerCode($order);
+            $cust = $pickedCode ?? $this->erpCustomerCode($customer);
+            $deliveryPoint = $this->deliveryPoint($customer, $pickedCode);
 
             return SaleOrderHeader::create(array_merge(config('sale_order.header_defaults', []), [
                 'IMPORTAUTOCOUNTER' => $this->nextValue(SaleOrderHeader::class, 'IMPORTAUTOCOUNTER', 'header_counter_start'),
@@ -125,6 +127,20 @@ class SaleOrderService
                 'CrmCustomerId' => $customer->Id,
             ], $this->headerOptionColumns($order)));
         });
+    }
+
+    /**
+     * ITEMDESCRIPTION for the ERP line: the maker's per-product Remarks when
+     * typed, otherwise the product name (previous behaviour).
+     */
+    private function lineDescription(Order $order, ?Product $product): ?string
+    {
+        $details = is_array($order->OrderDetails) ? $order->OrderDetails : [];
+        $remark = trim((string) ($details['Remarks'] ?? ''));
+
+        return $remark !== ''
+            ? $this->str($remark, 255)
+            : $this->str($product->Name ?? null, 255);
     }
 
     private function createLine(SaleOrderHeader $header, Order $order, Product $product, $caller): SaleOrderLine
@@ -161,7 +177,7 @@ class SaleOrderService
                 'SUBCODE06' => $this->str($spec['SUBCODE06'] ?? null, 50),
                 'SUBCODE07' => $this->str($spec['SUBCODE07'] ?? null, 50),
                 'SUBCODE08' => $this->str($product->ShadeNo, 50),                        // Shade No
-                'ITEMDESCRIPTION' => $this->str($product->Name, 255),
+                'ITEMDESCRIPTION' => $this->lineDescription($order, $product),
 
                 // Quantity / unit.
                 // ORIGINALUSERPRIMARYQUANTITY = what the customer asked for
@@ -250,6 +266,7 @@ class SaleOrderService
             'ORIGINALUSERPRIMARYQUANTITY' => $qty,
             'PRICE' => $price,
             'PRICERETRIEVED' => $price,
+            'ITEMDESCRIPTION' => $this->lineDescription($order, Product::find($line->CrmProductId)),
             'IMPLASTUPDATEDATETIME' => $now,
         ];
         if ($order->DeliveryDate) {
@@ -260,7 +277,7 @@ class SaleOrderService
         $area = trim((string) ($order->AreaCode ?? ''));
         if ($area !== '' && $area !== 'NA') {
             $headerUpdate['AREACODE'] = $area;
-        }   
+        }
         if (!empty($details['PaymentMethod'])) {
             $update['PAYMENTMETHODCODE'] = (string) $details['PaymentMethod'];
             $headerUpdate['PAYMENTMETHODCODE'] = (string) $details['PaymentMethod'];
@@ -301,6 +318,14 @@ class SaleOrderService
             $all = \Illuminate\Support\Facades\Schema::getColumnListing($model->getTable());
             return array_values(array_filter($all, fn($c) => !in_array($c, $modelClass::CRM_ONLY_COLUMNS, true)));
         });
+    }
+
+    /** Customer code picked on Product Selection (stored on the order); null when none was picked. */
+    private function pickedCustomerCode(Order $order): ?string
+    {
+        $d = is_array($order->OrderDetails) ? $order->OrderDetails : [];
+        $code = trim((string) ($d['CustomerCode'] ?? ''));
+        return $code !== '' ? mb_substr($code, 0, 50) : null;
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -401,33 +426,38 @@ class SaleOrderService
      *
      * @return array{uniqueId: ?string, addressee: ?string}
      */
-    public function deliveryPoint(Customer $customer): array
+    public function deliveryPoint(Customer $customer, ?string $code = null): array
     {
         $numberId = trim((string) ($customer->OracleId ?? ''));
         if ($numberId === '') {
             return ['uniqueId' => null, 'addressee' => null];
         }
 
-        if (array_key_exists($numberId, $this->deliveryPointCache)) {
-            return $this->deliveryPointCache[$numberId];
+        // Cached per customer AND code: two codes of one customer can have different delivery points.
+        $cacheKey = $numberId . '|' . ($code ?? '');
+        if (array_key_exists($cacheKey, $this->deliveryPointCache)) {
+            return $this->deliveryPointCache[$cacheKey];
         }
 
         $result = ['uniqueId' => null, 'addressee' => null];
         try {
-            $row = DB::connection('oracle')
+            $base = DB::connection('oracle')
                 ->table('ORDERPARTNER')
                 ->where('ORDERBUSINESSPARTNERNUMBERID', $numberId)
                 ->where('CUSTOMERSUPPLIERTYPE', '1')
-                ->select('DELIVERYPOINTUNIQUEID')
-                ->first();
+                ->select('DELIVERYPOINTUNIQUEID');
+
+            $row = null;
+            if ($code !== null) {
+                $row = (clone $base)->whereRaw('TRIM(CUSTOMERSUPPLIERCODE) = ?', [$code])->first();
+            }
+            if (!$row) {
+                $row = $base->first();   // no code picked / not found: old behaviour
+            }
 
             if ($row) {
-                // Oracle returns column names in an implementation-defined case;
-                // normalise to UPPER so we always use a predictable key.
                 $arr = array_change_key_case((array) $row, CASE_UPPER);
 
-                // The column we selected is DELIVERYPOINTUNIQUEID — that is the
-                // uniqueId we must write into SALESORDERIBEAN.DELIVERYPOINTUNIQUEID.
                 $uniqueId = isset($arr['DELIVERYPOINTUNIQUEID']) && $arr['DELIVERYPOINTUNIQUEID'] !== null
                     ? trim((string) $arr['DELIVERYPOINTUNIQUEID'])
                     : null;
@@ -435,8 +465,6 @@ class SaleOrderService
 
                 $addressee = null;
                 if ($uniqueId !== null) {
-                    // Second query: fetch the human-readable delivery address text
-                    // from ADDRESS using the UNIQUEID we just resolved.
                     try {
                         $addrRow = DB::connection('oracle')
                             ->table('ADDRESS')
@@ -470,7 +498,7 @@ class SaleOrderService
             Log::warning('SaleOrderService: no ORDERPARTNER.DELIVERYPOINTUNIQUEID found for Customers.OracleId ' . $numberId . ' — DELIVERYPOINTUNIQUEID left null.');
         }
 
-        return $this->deliveryPointCache[$numberId] = $result;
+        return $this->deliveryPointCache[$cacheKey] = $result;
     }
 
     /**
@@ -570,10 +598,16 @@ class SaleOrderService
     }
 
     /**
-     * SUBCODE02..07 + ITEMTYPECODE of an Oracle product, read from
-     * FULLITEMKEYDECODER (same table OrderController already uses to verify
-     * the product). Any failure just returns [] — the line is still staged,
-     * with those sub-codes NULL.
+     * SUBCODE02..07 + ITEMTYPECODE of the EXACT Oracle product the user picked.
+     *
+     * A sort/shade can have several decoder rows that differ only in a subcode
+     * (e.g. 6675 CHAKRY37 = NORMAL / STAINGUARD / ANTIVIRAL in SUBCODE07), so
+     * matching on sort+shade alone picks the wrong variant. We therefore match,
+     * in order:
+     *   1) ORDERITEMCODE  (saved on Products.OrderItemCode at selection time)
+     *   2) SHORTDESCRIPTION = Products.Name (also saved at selection time)
+     *   3) legacy sort+shade lookup (only if 1 and 2 find nothing)
+     * Any failure returns [] — the line is still staged, sub-codes NULL.
      */
     private function itemSpec(Product $product): array
     {
@@ -585,19 +619,56 @@ class SaleOrderService
             return [];
         }
 
-        $key = $product->SortNo . '|' . $product->ShadeNo;
+        $orderItemCode = trim((string) $product->OrderItemCode);
+        $name = trim((string) $product->Name);
+
+        // Cache key includes the variant, not just sort|shade.
+        $key = $product->SortNo . '|' . $product->ShadeNo . '|' . $orderItemCode . '|' . $name;
         if (array_key_exists($key, $this->specCache)) {
             return $this->specCache[$key];
         }
 
         try {
-            $q = DB::connection('oracle')->table('FULLITEMKEYDECODER')
-                ->select('ITEMTYPECODE', 'SUBCODE02', 'SUBCODE03', 'SUBCODE04', 'SUBCODE05', 'SUBCODE06', 'SUBCODE07')
-                ->where('SUBCODE01', $product->SortNo);
-            if ($product->ShadeNo !== null && $product->ShadeNo !== '') {
-                $q->where('SUBCODE08', $product->ShadeNo);
+            $cols = ['f.ITEMTYPECODE', 'f.SUBCODE02', 'f.SUBCODE03', 'f.SUBCODE04', 'f.SUBCODE05', 'f.SUBCODE06', 'f.SUBCODE07'];
+
+            $bySortShade = function ($q) use ($product) {
+                $q->where('f.SUBCODE01', $product->SortNo);
+                if ($product->ShadeNo !== null && $product->ShadeNo !== '') {
+                    $q->where('f.SUBCODE08', $product->ShadeNo);
+                }
+                return $q;
+            };
+
+            $row = null;
+
+            // 1) Exact variant by ORDERITEMCODE
+            if ($orderItemCode !== '') {
+                $row = $bySortShade(DB::connection('oracle')->table('FULLITEMKEYDECODER as f'))
+                    ->whereRaw('TRIM(f.ORDERITEMCODE) = ?', [$orderItemCode])
+                    ->select($cols)->orderBy('f.ITEMTYPECODE')->first();
             }
-            $row = $q->first();
+
+            // 2) Exact variant by name (older products with no OrderItemCode saved)
+            if (!$row && $name !== '') {
+                $row = $bySortShade(DB::connection('oracle')->table('FULLITEMKEYDECODER as f'))
+                    ->whereRaw('TRIM(f.SHORTDESCRIPTION) = ?', [$name])
+                    ->select($cols)->orderBy('f.ITEMTYPECODE')->first();
+            }
+
+            // 3) Legacy fallback: active variant by sort+shade, then any
+            if (!$row) {
+                $row = $bySortShade(
+                    DB::connection('oracle')->table('PRODUCT as p')
+                        ->join('FULLITEMKEYDECODER as f', fn($join) => \App\Support\OracleItemJoin::productToDecoder($join))
+                        ->whereNull('p.FINALDATE')
+                        ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), \App\Http\Controllers\Api\ProductController::ALLOWED_ITEM_TYPES)
+                )->select($cols)->orderBy('f.ITEMTYPECODE')->first();
+            }
+            if (!$row) {
+                $row = $bySortShade(DB::connection('oracle')->table('FULLITEMKEYDECODER as f'))
+                    ->select($cols)->first();
+            }
+
             $spec = $row ? array_change_key_case((array) $row, CASE_UPPER) : [];
         } catch (Throwable $e) {
             Log::warning('SaleOrderService: Oracle item-spec lookup failed — sub-codes left NULL. ' . $e->getMessage());
@@ -606,6 +677,7 @@ class SaleOrderService
 
         return $this->specCache[$key] = $spec;
     }
+
 
     /** Retry on a duplicate-key race (two orders grabbing the same next number). */
     private function withRetry(callable $fn, int $maxAttempts = 5)

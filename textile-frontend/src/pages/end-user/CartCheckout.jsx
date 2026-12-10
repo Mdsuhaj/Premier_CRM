@@ -271,6 +271,7 @@ export default function CartCheckout() {
           cartRef,
           areaCode,
           deliveryPoint,
+          customerCode: orderOptions.customerCode || undefined,
           items: cart.map((l) => ({
             oracleProduct: {
               id: l.product.Id,
@@ -408,8 +409,7 @@ export default function CartCheckout() {
         <p style={S.infoTitle}>👤 Customer Information</p>
         <div style={S.infoGrid}>
           <div><p style={S.infoLabel}>Customer Name</p><p style={S.infoValue}>{customer?.shortname || "—"}</p></div>
-          <div><p style={S.infoLabel}>Customer Code</p><p style={S.infoValue}>{customer?.customerCode || "—"}</p></div>
-          <div> <p style={S.infoLabel}>Area / Region</p> <p style={S.infoValue}> {customer?.town ? `${customer.town} — ${customer.district || ""}` : "—"} </p> </div>
+          <div><p style={S.infoLabel}>Customer Code</p><p style={S.infoValue}>{orderOptions.customerCode || customer?.customerCode || "—"}</p></div>          <div> <p style={S.infoLabel}>Area / Region</p> <p style={S.infoValue}> {customer?.town ? `${customer.town} — ${customer.district || ""}` : "—"} </p> </div>
           <div><p style={S.infoLabel}>Sales Officer Name</p><p style={S.infoValue}>{user.name || "—"}</p></div>
           <div><p style={S.infoLabel}>Date</p><p style={S.infoValue}>{formatDate(new Date())}</p></div>
         </div>

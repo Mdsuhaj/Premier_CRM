@@ -169,7 +169,7 @@ class OrderController extends Controller
 
         $orders = $query->orderByDesc('Id')->get();
 
-        \App\Services\CustomerCodeResolver::preload($orders->map(fn ($o) => $o->customer->OracleId ?? null));
+        \App\Services\CustomerCodeResolver::preload($orders->map(fn($o) => $o->customer->OracleId ?? null));
         $orders->each(function ($o) {
             if ($o->customer) {
                 $o->customer->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($o->customer));
@@ -510,6 +510,7 @@ class OrderController extends Controller
             'notes' => 'nullable|string',
             'cartRef' => 'nullable|string|max:80',
             'areaCode' => 'nullable|string|max:20',
+            'customerCode' => 'nullable|string|max:50',
             'items' => 'required|array|min:1|max:300',
             'items.*.oracleProduct' => 'required|array',
             'items.*.oracleProduct.id' => 'nullable',
@@ -534,6 +535,16 @@ class OrderController extends Controller
 
         $orderCustomer = $this->resolveOracleCustomer((string) $v['oracleCustomerId'], $caller);
         $cartRef = $v['cartRef'] ?? ('CART-' . now()->timestamp . '-' . $orderCustomer->Id);
+
+        $pickedCode = trim((string) ($v['customerCode'] ?? ''));
+        if ($pickedCode !== '') {
+            $ok = DB::connection('oracle')->table('ORDERPARTNER')
+                ->where('ORDERBUSINESSPARTNERNUMBERID', (string) $v['oracleCustomerId'])
+                ->where('CUSTOMERSUPPLIERTYPE', '1')
+                ->whereRaw('TRIM(CUSTOMERSUPPLIERCODE) = ?', [$pickedCode])
+                ->exists();
+            abort_unless($ok, 422, "Customer code {$pickedCode} does not belong to this customer. Please select the code again on Product Selection.");
+        }
 
         $orders = DB::transaction(function () use ($v, $orderCustomer, $caller, $cartRef) {
             $created = [];
@@ -578,6 +589,9 @@ class OrderController extends Controller
                 $details['ProductName'] = $product->Name;
                 $details['OracleCustomerId'] = (string) $v['oracleCustomerId'];
                 $details['CustomerName'] = $orderCustomer->Name;
+                if (!empty($v['customerCode'])) {
+                    $details['CustomerCode'] = trim((string) $v['customerCode']);
+                }
 
                 $order = $this->createOrderWithUniqueCode([
                     '_AreaCode' => $this->resolveAreaCode($v['areaCode'] ?? null, $orderCustomer),
@@ -983,7 +997,7 @@ class OrderController extends Controller
         $groups = [];
         $reviewOrders = $q->orderBy('CreatedAt')->get();
         \App\Services\CustomerCodeResolver::preload($reviewOrders->map(
-            fn ($x) => $x->customer->OracleId ?? (((array) ($x->OrderDetails ?? []))['OracleCustomerId'] ?? null)
+            fn($x) => $x->customer->OracleId ?? (((array) ($x->OrderDetails ?? []))['OracleCustomerId'] ?? null)
         ));
         foreach ($reviewOrders as $o) {
             $d = (array) ($o->OrderDetails ?? []);
@@ -1799,10 +1813,7 @@ class OrderController extends Controller
 
         $q = DB::connection('oracle')
             ->table('PRODUCT as p')
-            ->join('FULLITEMKEYDECODER as f', function ($join) {
-                $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
-                    ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
-            })
+            ->join('FULLITEMKEYDECODER as f', fn($join) => \App\Support\OracleItemJoin::productToDecoder($join))
             ->where('p.ABSUNIQUEID', $oracleId)
             ->whereNull('p.FINALDATE')   // block products whose production has stopped
             ->where('f.SUBCODE01', $sortNo)

@@ -302,14 +302,29 @@ export default function ProductSelection({ customerMode = false }) {
   };
   const hideNameTip = () => setNameTip(null);
 
-  // Keeps the two Blouse split tables scrolling together.
+  // Hover card for Short No: all 8 sub-codes + item code of that exact row
+  const showCodeTip = (e, p) => {
+    if (!p) return;
+    const sc = p.SubCodes || {};
+    const rows = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => {
+      const k = "SUBCODE" + String(n).padStart(2, "0");
+      return [k, sc[k] != null && String(sc[k]).trim() !== "" ? String(sc[k]).trim() : "—"];
+    });
+    rows.push(["ITEM CODE", p.ItemCode ? String(p.ItemCode).replace(/\s+/g, " ").trim() : "—"]);
+    const r = e.currentTarget.getBoundingClientRect();
+    // card is up to ~450px wide and centred on x, so keep at least 240px from each side
+    // left edge of the card = left edge of the Short No cell (card drops straight down)
+    // wide horizontal card: starts at the Short No cell, but never goes off the screen
+    const x = Math.max(12, Math.min(r.left, window.innerWidth - 772));
+    setNameTip({ rows, x, y: r.bottom + 8 });
+  };
+
+  // The two Blouse split tables scroll separately (each has its own scrollbar).
   const leftScrollRef = useRef(null);
   const rightScrollRef = useRef(null);
   const singleScrollRef = useRef(null);   // the non-Blouse product table
-  const handleSplitScroll = (which) => (e) => {
-    setNameTip(null);
-    const target = which === "left" ? rightScrollRef.current : leftScrollRef.current;
-    if (target && target.scrollTop !== e.target.scrollTop) target.scrollTop = e.target.scrollTop;
+  const handleSplitScroll = (which) => () => {
+    setNameTip(null);   // only hide the product-name hover card while scrolling
   };
 
   // Secondary filter row: Short No / Shade search + UOM dropdown.
@@ -330,6 +345,9 @@ export default function ProductSelection({ customerMode = false }) {
   const [cart, setCart] = useState([]);
   // Tax / CD Flag / Price for each garment type + ONE Delivery Point for the order.
   const [orderOptions, setOrderOptionsState] = useState(() => getOrderOptions(""));
+  // ERP customer code picked in the dropdown. Stored with the other order options, so it follows the
+  // cart (drafts, Back to Catalog) and is sent with the order.
+  const customerCode = orderOptions.customerCode || "";
   const [deliveryPoints, setDeliveryPoints] = useState([]);
   const [priceOptions, setPriceOptions] = useState(DEFAULT_PRICE_OPTIONS);
   const [optionsLoaded, setOptionsLoaded] = useState(false);
@@ -367,13 +385,13 @@ export default function ProductSelection({ customerMode = false }) {
     let cancelled = false;
     if (!areaCode) {
       if (!customerId) { setCustomers([]); return; }
-      API.get("/customers", { params: { source: "oracle", numberid: customerId } })
+      API.get("/customers", { params: { source: "oracle", numberid: customerId, split_codes: customerMode ? undefined : 1 } })
         .then((r) => { if (!cancelled) setCustomers(r.data); })
         .catch(() => { });
       return () => { cancelled = true; };
     }
     setCustomersLoading(true);
-    API.get("/customers", { params: { source: "oracle", area: areaCode } })
+    API.get("/customers", { params: { source: "oracle", area: areaCode, split_codes: 1 } })
       .then((r) => { if (!cancelled) setCustomers(r.data); })
       .catch(() => { if (!cancelled) setError("Failed to load customers for this area."); })
       .finally(() => { if (!cancelled) setCustomersLoading(false); });
@@ -416,6 +434,16 @@ export default function ProductSelection({ customerMode = false }) {
     const unsub = subscribeToOrderOptions(() => setOrderOptionsState(getOrderOptions(customerId)));
     return unsub;
   }, [customerId]);
+
+  // A customer with ONE code: pick it automatically. With several codes the officer chooses.
+  useEffect(() => {
+    if (customerMode || !customerId || customerCode) return;
+    const rows = customers.filter((c) => String(c.numberid) === String(customerId));
+    if (rows.length === 1 && rows[0].customerCode) {
+      saveOrderOptions(customerId, { ...getOrderOptions(customerId), customerCode: String(rows[0].customerCode) });
+    }
+    // eslint-disable-next-line
+  }, [customers, customerId, customerCode]);
 
   // Delivery points (Oracle) + Price codes for the chosen customer.
   useEffect(() => {
@@ -481,7 +509,29 @@ export default function ProductSelection({ customerMode = false }) {
     return () => document.removeEventListener("mousedown", onClick);
   }, []);
 
-  const customer = customers.find((c) => String(c.numberid) === String(customerId)) || null;
+  // The list now has one row per customer code, so match on id AND code.
+  const rowsOfCustomer = customers.filter((c) => String(c.numberid) === String(customerId));
+  const customer =
+    rowsOfCustomer.find((c) => customerCode && String(c.customerCode) === String(customerCode)) ||
+    rowsOfCustomer[0] || null;
+  // A customer with several codes must have one chosen before ordering.
+  const needsCode = !customerMode && !!customerId && !customerCode && rowsOfCustomer.length > 1;
+
+  // Dropdown pick. The option value is "numberid|customerCode".
+  const pickCustomerOption = (val) => {
+    const [nid, code = ""] = String(val).split("|");
+    const prev = getOrderOptions(nid).customerCode || "";
+    if (String(nid) === String(customerId) && code === prev) return;
+    // One cart = one customer code. Switching code with items in the cart starts a fresh cart.
+    if (prev && code !== prev && getCart(nid).length > 0) {
+      if (!window.confirm(`This customer's cart has items for code ${prev}. Switching to ${code} will clear the cart. Continue?`)) return;
+      clearCart(nid);
+      setRowQty({});
+      setRowRemarks({});
+    }
+    saveOrderOptions(nid, { ...getOrderOptions(nid), customerCode: code });
+    setParams(nid ? { areaCode, customerId: nid } : { areaCode });
+  };
 
   const setCustomerId = (id) => {
     setParams(id ? { areaCode, customerId: id } : { areaCode });
@@ -545,7 +595,8 @@ export default function ProductSelection({ customerMode = false }) {
       signal: ctrl.signal,
     })
       .then((res) => {
-        setProducts(res.data.data || []);
+        const seen = new Set();
+        setProducts((res.data.data || []).filter((p) => !seen.has(p.RowKey) && seen.add(p.RowKey)));
         setTotalRows(res.data.total || 0);
         setError("");
       })
@@ -718,6 +769,7 @@ export default function ProductSelection({ customerMode = false }) {
   // "+ Add": alerts if no quantity has been entered for the row.
   const addRowToCart = (product) => {
     if (!customerId) { setError("Select a customer first."); return; }
+    if (needsCode) { window.alert("This customer has more than one customer code. Please select the code in the Customer dropdown."); return; }
     let qty, extra;
     if (isBlouseTab) {
       qty = getRowQty(product.RowKey);
@@ -813,6 +865,7 @@ export default function ProductSelection({ customerMode = false }) {
       return;
     }
     if (!customerId) { window.alert("Please select a customer first."); return; }
+    if (needsCode) { window.alert("This customer has more than one customer code. Please select the code in the Customer dropdown."); return; }
     if (cart.length === 0) {
       window.alert("Please select at least one product.");
       return;
@@ -992,7 +1045,13 @@ export default function ProductSelection({ customerMode = false }) {
               return (
                 <tr key={p.RowKey}>
                   <td style={S.tdShade}>{i + 1}</td>
-                  <td style={S.tdShade}>{sortNoFor(p)}</td>
+                  <td
+                    style={{ ...S.tdShade, cursor: "default" }}
+                    onMouseEnter={(e) => showCodeTip(e, p)}
+                    onMouseLeave={hideNameTip}
+                  >
+                    {sortNoFor(p)}
+                  </td>
                   <td style={S.tdShadeFull}><span style={S.shadeNo}>{dummyShadeNo(p, i)}</span></td>
                   <td
                     style={{ ...S.tdShade, cursor: "default" }}
@@ -1085,7 +1144,13 @@ export default function ProductSelection({ customerMode = false }) {
               return (
                 <tr key={p.RowKey}>
                   <td style={S.td}>{pageOffset + i + 1}</td>
-                  <td style={S.td}>{sortNoFor(p)}</td>
+                  <td
+                    style={{ ...S.td, cursor: "default" }}
+                    onMouseEnter={(e) => showCodeTip(e, p)}
+                    onMouseLeave={hideNameTip}
+                  >
+                    {sortNoFor(p)}
+                  </td>
                   <td style={S.td}><span style={S.shadeNo}>{dummyShadeNo(p, i)}</span></td>
                   <td
                     style={{ ...S.td, cursor: "default" }}
@@ -1195,9 +1260,12 @@ export default function ProductSelection({ customerMode = false }) {
                   emptyStyle={S.comboEmpty}
                   disabled={!areaCode && !customerId}
                   placeholder={!areaCode && !customerId ? "Choose an area code first…" : customersLoading ? "Loading customers…" : "🔍 Search customer code / name…"}
-                  options={customers.map((c) => ({ value: c.numberid, label: c.customerCode ? `${c.customerCode}-${c.shortname}` : c.shortname }))}
-                  value={customerId}
-                  onChange={setCustomerId}
+                  options={customers.map((c) => {
+                    const code = c.customerCode || c.customerCodes?.[0] || "";
+                    return { value: `${c.numberid}|${code}`, label: code ? `${code}-${c.shortname}` : c.shortname };
+                  })}
+                  value={customerId ? `${customerId}|${customerCode}` : ""}
+                  onChange={pickCustomerOption}
                 />
               </div>
             </>)}
@@ -1209,8 +1277,8 @@ export default function ProductSelection({ customerMode = false }) {
               <p style={S.infoValue}>{customer?.shortname || "—"}</p>
             </div>
             <div>
-              <p style={S.infoLabel}>Customer Code</p>
-              <p style={S.infoValue}>{customer?.customerCode || "—"}</p>
+              <p style={S.infoLabel}>{!customerCode && (customer?.customerCodes?.length || 0) > 1 ? "Customer Codes" : "Customer Code"}</p>
+              <p style={S.infoValue}>{needsCode ? "Select a code" : (customerCode || (customer?.customerCodes?.length ? customer.customerCodes.join(", ") : (customer?.customerCode || "—")))}</p>
             </div>
             <div>
               <p style={S.infoLabel}>Mobile Number</p>
@@ -1501,8 +1569,36 @@ export default function ProductSelection({ customerMode = false }) {
 
         {/* Full product name hover card */}
         {nameTip && (
-          <div style={{ ...S.nameTip, left: nameTip.x, top: nameTip.y }}>
-            {nameTip.text}
+          <div
+            style={{
+              ...S.nameTip, left: nameTip.x, top: nameTip.y,
+              ...(nameTip.rows ? { transform: "none", textAlign: "left", width: 760, maxWidth: "calc(100vw - 24px)", fontWeight: 500 } : {}),
+            }}
+          >
+            {nameTip.rows ? (
+              <div>
+                {/* SUBCODE01 … SUBCODE08 side by side */}
+                <div style={{ display: "flex", flexWrap: "wrap", rowGap: 8 }}>
+                  {nameTip.rows.slice(0, 8).map(([k, v], idx) => (
+                    <div
+                      key={k}
+                      style={{
+                        flex: "1 1 0", minWidth: 80, padding: "0 6px", textAlign: "center",
+                        borderRight: idx < 7 ? "1px solid rgba(255,255,255,0.22)" : "none",
+                      }}
+                    >
+                      <div style={{ opacity: 0.7, fontSize: 10.5, letterSpacing: "0.03em" }}>{k}</div>
+                      <div style={{ fontWeight: 700, marginTop: 2 }}>{v}</div>
+                    </div>
+                  ))}
+                </div>
+                {/* ITEM CODE on its own line below */}
+                <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.22)", textAlign: "center" }}>
+                  <span style={{ opacity: 0.7, marginRight: 8 }}>ITEM CODE</span>
+                  <span style={{ fontWeight: 700 }}>{nameTip.rows[8][1]}</span>
+                </div>
+              </div>
+            ) : nameTip.text}
           </div>
         )}
       </div>

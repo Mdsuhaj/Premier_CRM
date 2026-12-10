@@ -155,14 +155,27 @@ class OracleSalesOrderTransfer
         if ($blank($row['DELIVERYPOINTUNIQUEID'] ?? null)) {
             $row['DELIVERYPOINTUNIQUEID'] = $partner['uniqueId'];
         }
-        if ($blank($row['DELIVERYPOINTCODE'] ?? null) && $partner['code'] !== null) {
-            $row['DELIVERYPOINTCODE'] = $partner['code'];
-        }
+        // Delivery Point code = the point the Maker chose on Product Selection (ADDRESS.CODE).
+        // Nothing chosen -> NULL (no fallback to the customer's default ORDERPARTNER code).
+        $row['DELIVERYPOINTCODE'] = $this->chosenDeliveryPointCode($header, $line);
+
         if ($blank($row['ORDPRNCUSTOMERSUPPLIERCODE'] ?? null)) {
             $row['ORDPRNCUSTOMERSUPPLIERCODE'] = $partner['customerCode'];
         }
         if ($blank($row['FNCORDPRNCUSTOMERSUPPLIERCODE'] ?? null)) {
             $row['FNCORDPRNCUSTOMERSUPPLIERCODE'] = $partner['customerCode'];
+        }
+
+        // Customer code the Maker picked: this exact code goes to the ERP header, together with the
+        // delivery point of THAT code's ORDERPARTNER row. Always evaluated, so $pickedCode is always defined.
+        $pickedCode = $this->chosenCustomerCode($header, $line);
+        if ($pickedCode !== null) {
+            $row['ORDPRNCUSTOMERSUPPLIERCODE'] = $pickedCode;
+            $row['FNCORDPRNCUSTOMERSUPPLIERCODE'] = $pickedCode;
+            $dpUnique = $this->deliveryPointUniqueIdForCode($line, $pickedCode);
+            if ($dpUnique !== null) {
+                $row['DELIVERYPOINTUNIQUEID'] = $dpUnique;
+            }
         }
 
         // IMPCREATIONUSER on the Oracle row must read as whichever System
@@ -203,9 +216,98 @@ class OracleSalesOrderTransfer
         if ($creationUser !== null) {
             $headerUpdate['IMPCREATIONUSER'] = $creationUser;
         }
+        $headerUpdate['DELIVERYPOINTCODE'] = $row['DELIVERYPOINTCODE'] ?? null;
+        if ($pickedCode !== null) {
+            $headerUpdate['ORDPRNCUSTOMERSUPPLIERCODE'] = $pickedCode;
+            $headerUpdate['FNCORDPRNCUSTOMERSUPPLIERCODE'] = $pickedCode;
+        }
         $header->forceFill($headerUpdate)->save();
 
         return ['success' => true, 'message' => 'Header sent to ERP.'];
+    }
+
+    /**
+     * ADDRESS.CODE of the delivery point the Maker picked, or null when none was picked.
+     * The dropdown label is "<ADDRESS.CODE> - <ADDRESSEE>" (OrderController@deliveryPointsFor)
+     * and is saved on Orders.OrderDetails['DeliveryPoint']. It is chosen once per cart,
+     * so any order on this header carries it; the line being transferred is checked first.
+     */
+    private function chosenDeliveryPointCode(SaleOrderHeader $header, SaleOrderLine $line): ?string
+    {
+        $ids = [];
+        if ($line->CrmOrderId) {
+            $ids[] = (int) $line->CrmOrderId;
+        }
+        foreach (SaleOrderLine::where('FATHERID', $header->RELATEDDEPENDENTID)->whereNotNull('CrmOrderId')->pluck('CrmOrderId') as $oid) {
+            $ids[] = (int) $oid;
+        }
+        $ids = array_values(array_unique($ids));
+        if (empty($ids)) {
+            return null;
+        }
+
+        $orders = \App\Models\Order::whereIn('Id', $ids)->get()->keyBy(fn($o) => (int) $o->Id);
+        foreach ($ids as $id) {
+            $o = $orders->get($id);
+            $d = $o && is_array($o->OrderDetails) ? $o->OrderDetails : [];
+            $label = trim((string) ($d['DeliveryPoint'] ?? ''));
+            if ($label === '') {
+                continue;
+            }
+            $code = trim(explode(' - ', $label, 2)[0]);
+            return $code !== '' ? mb_substr($code, 0, 50) : null;
+        }
+        return null;
+    }
+
+        /** Customer code the Maker picked (Orders.OrderDetails.CustomerCode) for this header; null if none. */
+    private function chosenCustomerCode(SaleOrderHeader $header, SaleOrderLine $line): ?string
+    {
+        $ids = [];
+        if ($line->CrmOrderId) {
+            $ids[] = (int) $line->CrmOrderId;
+        }
+        foreach (SaleOrderLine::where('FATHERID', $header->RELATEDDEPENDENTID)->whereNotNull('CrmOrderId')->pluck('CrmOrderId') as $oid) {
+            $ids[] = (int) $oid;
+        }
+        $ids = array_values(array_unique($ids));
+        if (empty($ids)) {
+            return null;
+        }
+        foreach (\App\Models\Order::whereIn('Id', $ids)->get() as $o) {
+            $d = is_array($o->OrderDetails) ? $o->OrderDetails : [];
+            $code = trim((string) ($d['CustomerCode'] ?? ''));
+            if ($code !== '') {
+                return mb_substr($code, 0, 50);
+            }
+        }
+        return null;
+    }
+
+    /** DELIVERYPOINTUNIQUEID of the ORDERPARTNER row that carries this customer code (null if none). */
+    private function deliveryPointUniqueIdForCode(SaleOrderLine $line, string $code): ?string
+    {
+        try {
+            $customerId = $line->CrmCustomerId;
+            if (!$customerId && $line->CrmOrderId) {
+                $customerId = \App\Models\Order::where('Id', $line->CrmOrderId)->value('CustomerId');
+            }
+            $numberId = trim((string) \App\Models\Customer::where('Id', $customerId)->value('OracleId'));
+            if ($numberId === '') {
+                return null;
+            }
+            $v = DB::connection('oracle')->table('ORDERPARTNER')
+                ->where('ORDERBUSINESSPARTNERNUMBERID', $numberId)
+                ->where('CUSTOMERSUPPLIERTYPE', '1')
+                ->whereRaw('TRIM(CUSTOMERSUPPLIERCODE) = ?', [$code])
+                ->whereNotNull('DELIVERYPOINTUNIQUEID')
+                ->value('DELIVERYPOINTUNIQUEID');
+            $v = $v !== null ? trim((string) $v) : '';
+            return $v !== '' ? $v : null;
+        } catch (Throwable $e) {
+            Log::warning('OracleSalesOrderTransfer: delivery point lookup for customer code failed', ['code' => $code, 'error' => $e->getMessage()]);
+            return null;
+        }
     }
 
     private function resolveOrderPartner(SaleOrderLine $line): ?array

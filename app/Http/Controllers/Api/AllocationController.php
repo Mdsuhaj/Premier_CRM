@@ -335,7 +335,144 @@ class AllocationController extends Controller
      * ("<no> <name>") for the existing column.
      */
 
-        /** The code the Maker sees (Oracle NUMBERID = Customers.OracleId); falls back to the local code. */
+    // ─────────────────────────────────────────────────────────────────────
+    //  Two-Checker safety (changes 1, 2 and 5). None of these alters what a
+    //  single user sees or does: they only act when someone else has changed
+    //  the same data in the meantime.
+    // ─────────────────────────────────────────────────────────────────────
+
+    /**
+     * Fingerprint of what a Checker edits on one order line: allocated qty,
+     * the 50 / 100-pcs split and meters. board() sends it with every row and
+     * store() compares it, so a save made from an outdated screen can't
+     * silently overwrite another Checker's numbers. Approver decisions and
+     * ERP transfers do NOT change it, so they never cause a false "changed".
+     */
+    private function lineVersion($line): string
+    {
+        if (!$line) {
+            return 'none';
+        }
+        return md5(implode('|', [
+            (int) $line->USERPRIMARYQUANTITY,
+            (int) $line->CrmAlloc50,
+            (int) $line->CrmAlloc100,
+            trim((string) ($line->CrmMeters ?? '')),
+        ]));
+    }
+
+    private function lineChangedSince($line, string $clientVersion): bool
+    {
+        if ($clientVersion === 'none') {
+            // The screen saw no line yet: only a conflict if someone has since allocated something on it.
+            return $line && ((int) $line->USERPRIMARYQUANTITY > 0 || (int) $line->CrmAlloc50 > 0 || (int) $line->CrmAlloc100 > 0);
+        }
+        return $this->lineVersion($line) !== $clientVersion;
+    }
+
+    /** 409 response when any submitted row was changed by someone else since the screen loaded; null otherwise. */
+    private function staleRowsResponse(array $byOrder, array $orderIds)
+    {
+        $lines = SaleOrderLine::whereIn('CrmOrderId', $orderIds)->get()
+            ->keyBy(fn($l) => (int) $l->CrmOrderId);
+
+        $changed = [];
+        foreach ($byOrder as $oid => $item) {
+            $ver = $item['rowVersion'] ?? null;
+            if ($ver === null || $ver === '') {
+                continue;   // older screen without a version: nothing to compare, behaves as before
+            }
+            if ($this->lineChangedSince($lines->get((int) $oid), (string) $ver)) {
+                $changed[] = (int) $oid;
+            }
+        }
+        if (empty($changed)) {
+            return null;
+        }
+
+        $codes = Order::whereIn('Id', $changed)->pluck('Code')->all();
+        $by = $lines
+            ->filter(fn($l) => in_array((int) $l->CrmOrderId, $changed, true) && $l->CrmAllocatedBy)
+            ->map(fn($l) => optional(User::find($l->CrmAllocatedBy))->name)
+            ->filter()->unique()->implode(', ');
+
+        return response()->json([
+            'message' => 'Order ' . implode(', ', $codes) . ' was changed' . ($by !== '' ? " by {$by}" : '')
+                . ' after you opened this page. Nothing was saved. The page has been refreshed — please check the new numbers and submit again.',
+            'conflicts' => $changed,
+        ], 409);
+    }
+
+    /**
+     * Re-runs store()'s two stock checks (total Mtr, and 50 / 100-pcs cases) on fresh data.
+     * Called inside the transaction AFTER the product row is locked, so two Checkers saving the
+     * same product at the same moment are checked one after the other instead of both against old numbers.
+     */
+    private function stockCapViolation(Product $product, array $byOrder, array $orderIds, array $autoTotals, array $splitInfo, $available): ?string
+    {
+        $consumedByOthers = SaleOrderLine::where('CrmProductId', $product->Id)
+            ->whereNotIn('CrmOrderId', $orderIds)
+            ->get(['USERPRIMARYQUANTITY', 'CrmMeters', 'CrmTotalMtrQty'])
+            ->sum(fn($l) => $this->lineMtrTotal($l));
+
+        $existingLines = SaleOrderLine::whereIn('CrmOrderId', $orderIds)->get()
+            ->keyBy(fn($l) => (int) $l->CrmOrderId);
+
+        $consumedBySubmitted = 0;
+        foreach ($byOrder as $oid => $item) {
+            $consumedBySubmitted += $autoTotals[$oid] ?? $this->projectedMtrTotal(
+                $existingLines->get((int) $oid),
+                (int) $item['allocatedQty'],
+                $item['meters'] ?? null
+            );
+        }
+        $grandTotal = $consumedByOthers + $consumedBySubmitted;
+        if ($available !== null && $grandTotal > $available) {
+            $shown = round($grandTotal, 2);
+            return "Total allocated ({$shown}) can't exceed available stock ({$available}).";
+        }
+
+        $wantCases = [];
+        foreach ($splitInfo as $si) {
+            if ($si['code'] === '') {
+                continue;
+            }
+            $wantCases[$si['code']][50] = ($wantCases[$si['code']][50] ?? 0) + $si['a50'];
+            $wantCases[$si['code']][100] = ($wantCases[$si['code']][100] ?? 0) + $si['a100'];
+        }
+        if (!empty($wantCases)) {
+            $caseStock = app(\App\Services\PackingStock::class)->caseStock(array_keys($wantCases), $existingLines->pluck('Id')->all());
+            foreach ($wantCases as $code => $w) {
+                if (!($caseStock[$code]['known'] ?? false)) {
+                    continue;
+                }
+                if ($w[50] > $caseStock[$code]['avail50']) {
+                    return "Only {$caseStock[$code]['avail50']} case(s) of 50 Pcs are available for this product.";
+                }
+                if ($w[100] > $caseStock[$code]['avail100']) {
+                    return "Only {$caseStock[$code]['avail100']} case(s) of 100 Pcs are available for this product.";
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Cache lock so two Approvers can't transfer the same line at the same time.
+     * Returns the lock, null when no lock store is available (then everything behaves exactly as
+     * before), or false when someone else is transferring that line right now. Expires by itself.
+     */
+    private function tryLock(string $key, int $seconds = 90)
+    {
+        try {
+            $lock = Cache::lock($key, $seconds);
+            return $lock->get() ? $lock : false;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /** The code the Maker sees (Oracle NUMBERID = Customers.OracleId); falls back to the local code. */
     private function displayCustomerCode($customer): ?string
     {
         return \App\Services\CustomerCodeResolver::forCustomer($customer);
@@ -516,6 +653,10 @@ class AllocationController extends Controller
             // savedAllocated 0 on the frontend even after Checker saved a qty.
             ->map(fn($group) => $group->keyBy(fn($line) => (int) $line->CrmOrderId));
 
+        // Names for the small "by <name>" label under Allocation Status.
+        $allocatorIds = $allocationsByProduct->flatMap(fn($g) => $g->pluck('CrmAllocatedBy'))->filter()->unique()->values();
+        $allocatorNames = $allocatorIds->isEmpty() ? collect() : User::whereIn('id', $allocatorIds)->pluck('name', 'id');
+
         $ordersByProduct = $orders->groupBy('ProductId');
 
         $result = [];
@@ -604,6 +745,11 @@ class AllocationController extends Controller
                     'status' => $allocation->CrmAllocationStatus ?? null,
                     'remarks' => $allocation->CrmRemarks ?? null,
                     'erpStatus' => $allocation->CrmErpStatus ?? 'not_transferred',
+                    // Version of the editable numbers (see lineVersion) + who last allocated them.
+                    'version' => $this->lineVersion($allocation),
+                    'allocatedBy' => ($allocation && $allocation->CrmAllocatedBy && (int) $allocation->USERPRIMARYQUANTITY > 0)
+                        ? ($allocatorNames->get((int) $allocation->CrmAllocatedBy) ?? null)
+                        : null,
                     'erpRefNo' => $erpRefByOrderId[(int) $order->Id] ?? null,
                     'decidedAt' => $allocation && $allocation->CrmDecidedAt ? $allocation->CrmDecidedAt->toDateTimeString() : null,
                     'erpTransferredAt' => $allocation && $allocation->CrmErpTransferredAt ? $allocation->CrmErpTransferredAt->toDateTimeString() : null,
@@ -766,15 +912,25 @@ class AllocationController extends Controller
             try {
                 $rows = DB::connection('oracle')
                     ->table('PRODUCT as p')
-                    ->join('FULLITEMKEYDECODER as f', function ($join) {
-                        $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
-                            ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
-                    })
+                    ->join('FULLITEMKEYDECODER as f', fn ($join) => \App\Support\OracleItemJoin::productToDecoder($join))
                     ->where('p.FIRSTUSERGRPCODE', $code)
                     ->whereIn(DB::raw('TRIM(f.SUBCODE01)'), $sorts)
-                    ->select('f.SUBCODE01 as sort_no', 'f.SUBCODE08 as shade_no', 'f.ORDERITEMCODE as order_item_code')
+                    ->select('f.SUBCODE01 as sort_no', 'f.SUBCODE08 as shade_no', 'f.ORDERITEMCODE as order_item_code', 'p.FINALDATE as final_date')
                     ->distinct()
                     ->get();
+
+                // Active variants first (NULL FINALDATE), then the most recently
+                // stopped. First row wins below, so a stopped variant's code is only
+                // used when no active variant exists for that sort/shade. Sorted in
+                // PHP (not ORDER BY) to avoid DISTINCT + alias quirks on Oracle.
+                $rows = $rows->sort(function ($a, $b) {
+                    $fa = $a->final_date;
+                    $fb = $b->final_date;
+                    if ($fa === $fb) return 0;
+                    if ($fa === null) return -1;
+                    if ($fb === null) return 1;
+                    return strcmp((string) $fb, (string) $fa);
+                })->values();
             } catch (\Throwable $e) {
                 continue; // Oracle unreachable — leave null, retried on the next board load
             }
@@ -786,7 +942,9 @@ class AllocationController extends Controller
             foreach ($rows as $r) {
                 $sort = trim((string) $r->sort_no);
                 $shade = trim((string) $r->shade_no);
-                $bySortShade[$sort . '|' . $shade] = $r->order_item_code;
+                if (!isset($bySortShade[$sort . '|' . $shade])) {
+                    $bySortShade[$sort . '|' . $shade] = $r->order_item_code;
+                }
                 if (!isset($bySortOnly[$sort])) {
                     $bySortOnly[$sort] = $r->order_item_code;
                 }
@@ -908,6 +1066,7 @@ class AllocationController extends Controller
             'allocations.*.meters' => 'nullable|string|max:50',
             'allocations.*.alloc50' => 'nullable|integer|min:0',
             'allocations.*.alloc100' => 'nullable|integer|min:0',
+            'allocations.*.rowVersion' => 'nullable|string|max:64',
             'allocations.*.cdFlag' => 'nullable|boolean',
             'allocations.*.priceListCode' => 'nullable|string|max:50',
             'allocations.*.taxTemplate' => 'nullable|string|in:' . implode(',', self::TAX_TEMPLATE_CODES),
@@ -923,6 +1082,12 @@ class AllocationController extends Controller
             $byOrder[$item['orderId']] = $item;
         }
         $orderIds = array_keys($byOrder);
+
+        // Another Checker changed one of these rows after this screen was loaded? Save nothing, say so.
+        if ($stale = $this->staleRowsResponse($byOrder, $orderIds)) {
+            return $stale;
+        }
+
         // ── Meters are worked out from the ORDER, not typed ──────────────
         //   Blouse                     : allocated qty × Mtr per Qty
         //   Dhoti / Shirting / Suiting : 50-pcs cases × metres + 100-pcs cases × metres (PACKINGSLIP)
@@ -1021,7 +1186,18 @@ class AllocationController extends Controller
         $shortageOrderIds = [];
 
         $lineIds = [];
-        DB::transaction(function () use ($byOrder, $validated, $request, &$submittedRows, &$shortageOrderIds, &$lineIds, $available, $splitInfo, $autoTotals) {
+        $lineVersions = [];
+        DB::transaction(function () use ($byOrder, $validated, $request, &$submittedRows, &$shortageOrderIds, &$lineIds, &$lineVersions, $available, $splitInfo, $autoTotals, $product, $orderIds) {
+            // Two Checkers saving the same product: the second waits here until the first has finished,
+            // then is checked against the first one's saved numbers (same messages as the checks above).
+            Product::where('Id', $product->Id)->lockForUpdate()->first();
+            if ($stale = $this->staleRowsResponse($byOrder, $orderIds)) {
+                throw new \Illuminate\Http\Exceptions\HttpResponseException($stale);
+            }
+            if ($message = $this->stockCapViolation($product, $byOrder, $orderIds, $autoTotals, $splitInfo, $available)) {
+                throw new \Illuminate\Http\Exceptions\HttpResponseException(response()->json(['message' => $message], 422));
+            }
+
             foreach ($byOrder as $orderId => $item) {
                 $allocatedQty = $item['allocatedQty'];
 
@@ -1138,6 +1314,7 @@ class AllocationController extends Controller
                 $line->save();
                 $this->consumeFifo($line);
                 $lineIds[(int) $orderId] = (int) $line->Id;
+                $lineVersions[(int) $orderId] = $this->lineVersion($line->refresh());
 
                 // Flow: ADMIN -> Allots (Allocates) Order -> CRM updates
                 // Order -> Email -> Approver. Only rows that actually
@@ -1192,7 +1369,7 @@ class AllocationController extends Controller
         return response()->json([
             'message' => 'Allocation saved.',
             'lines' => array_map(
-                fn($orderId, $id) => ['orderId' => $orderId, 'id' => $id],
+                fn($orderId, $id) => ['orderId' => $orderId, 'id' => $id, 'version' => $lineVersions[$orderId] ?? null],
                 array_keys($lineIds),
                 array_values($lineIds)
             ),
@@ -1926,7 +2103,22 @@ class AllocationController extends Controller
             return response()->json(['message' => 'Already transferred.', 'erpStatus' => $allocation->CrmErpStatus]);
         }
 
-        $result = $transfer->transferLine($allocation, $request->user());
+        // Two Approvers clicking at once must not create two sales orders in Oracle.
+        $lock = $this->tryLock('erp-transfer-line-' . $allocation->Id);
+        if ($lock === false) {
+            return response()->json(['message' => 'This line is being transferred right now. Please refresh in a moment.'], 409);
+        }
+        try {
+            $allocation->refresh();
+            if ($allocation->CrmErpStatus === 'erp_so_created') {
+                return response()->json(['message' => 'Already transferred.', 'erpStatus' => $allocation->CrmErpStatus]);
+            }
+            $result = $transfer->transferLine($allocation, $request->user());
+        } finally {
+            if ($lock) {
+                $lock->release();
+            }
+        }
         if (!$result['success']) {
             return response()->json(['message' => $result['message']], 502);
         }
@@ -1977,7 +2169,23 @@ class AllocationController extends Controller
         $orderIds = [];
 
         foreach ($rows as $row) {
-            $result = $transfer->transferLine($row, $request->user());
+            $lock = $this->tryLock('erp-transfer-line-' . $row->Id);
+            if ($lock === false) {
+                $failed[] = ['id' => $row->Id, 'message' => 'Being transferred by another user.'];
+                continue;
+            }
+            try {
+                $row->refresh();
+                if ($row->CrmErpStatus === 'erp_so_created') {
+                    $failed[] = ['id' => $row->Id, 'message' => 'Already transferred.'];
+                    continue;
+                }
+                $result = $transfer->transferLine($row, $request->user());
+            } finally {
+                if ($lock) {
+                    $lock->release();
+                }
+            }
             if ($result['success']) {
                 $succeeded[] = $row->Id;
                 if ($row->CrmOrderId) {

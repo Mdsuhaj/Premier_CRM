@@ -58,6 +58,11 @@
 //    on the "allocation updated" event) are QUIET — loadBoard(true) keeps the
 //    table on screen instead of flashing "Loading…". Transfer to ERP also
 //    updates the rows on screen straight away.
+// 12. TWO-CHECKER SAFETY: every row carries a `version` fingerprint from the
+//    server and it is sent back as `rowVersion` on save, so a save made from
+//    an outdated screen is refused (409) instead of overwriting another
+//    Checker. "by <name>" shows under Allocation Status. The board also
+//    refreshes itself once a minute (only when nobody is typing / saving).
 import { useEffect, useMemo, useRef, useState, Fragment } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -435,6 +440,8 @@ export default function Batches() {
             alloc100: Number(c.alloc100) || 0,
             avail50: c.avail50 != null ? Number(c.avail50) : null,
             avail100: c.avail100 != null ? Number(c.avail100) : null,
+            version: c.version ?? null,          // lets the server spot a save made from an outdated screen
+            allocatedBy: c.allocatedBy || "",     // who last allocated this line
           });
         });
       });
@@ -471,6 +478,29 @@ export default function Batches() {
       window.removeEventListener("premier-allocation-updated", refresh);
       window.removeEventListener("storage", onStorage);
     };
+    // eslint-disable-next-line
+  }, []);
+
+  // Auto-refresh so two Checkers on different PCs see each other's changes.
+  // Skipped while this user is typing / saving, so it never disturbs an allocation in progress.
+  const autoRefreshGuardRef = useRef({});
+  autoRefreshGuardRef.current = {
+    dirty:
+      Object.keys(allocInputs).length > 0 || Object.keys(remarksInputs).length > 0 ||
+      Object.keys(meterInputs).length > 0 || Object.keys(splitInputs).length > 0,
+    busy: saving || transferringErp || busyDecision.size > 0 || alertModalOpen,
+  };
+  useEffect(() => {
+    const tick = () => {
+      const g = autoRefreshGuardRef.current;
+      if (document.hidden || g.dirty || g.busy) return;
+      const el = document.activeElement;
+      if (el && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) return;
+      loadBoard(true);
+    };
+    const id = setInterval(tick, 60000);                 // once a minute
+    document.addEventListener("visibilitychange", tick); // and when the tab is opened again
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", tick); };
     // eslint-disable-next-line
   }, []);
 
@@ -1126,16 +1156,19 @@ export default function Batches() {
               customerId: r.customerId,
               allocatedQty: totalAllocFor(r),
               meters: meterToSend(r),
+              ...(r.version ? { rowVersion: r.version } : {}),
               ...(r.isSplit ? { alloc50: r.alloc50 + splitFor(r).a50, alloc100: r.alloc100 + splitFor(r).a100 } : {}),
             })),
           })
             .then((res) => {
               anySubmitted = true;
               const lineIds = Object.fromEntries((res.data?.lines || []).map((l) => [String(l.orderId), l.id]));
+              const lineVers = Object.fromEntries((res.data?.lines || []).map((l) => [String(l.orderId), l.version]));
               toSubmit.forEach((r) => {
                 submittedKeys.push(r.key);
                 patches.set(r.key, {
                   allocationId: lineIds[String(r.orderId)] ?? r.allocationId ?? null,
+                  version: lineVers[String(r.orderId)] ?? r.version,
                   savedAllocated: totalAllocFor(r),
                   savedMtrTotal: rowMtrTotal(r),
                   meters: meterToSend(r),
@@ -1149,6 +1182,7 @@ export default function Batches() {
             .catch((err) => {
               const productName = productRows[0]?.productName || `Product ${productId}`;
               const msg = err.response?.data?.message || "Failed to save.";
+              if (err.response?.status === 409) loadBoard(true);   // another Checker changed it: show their numbers now
               productErrors.push(`${productName}: ${msg}`);
             })
         );
@@ -2313,6 +2347,9 @@ function AllocationRow({
           {rem
             ? <span className="tag tag-pending">{`Pending balance${left !== null ? " · " + fmtLeft(left) : ""}`}</span>
             : <span className={`tag ${statusTag.cls}`}>{statusTag.label}</span>}
+          {r.allocatedBy && r.savedAllocated > 0 && (
+            <div className="mr-text-xs" style={{ opacity: 0.7, marginTop: 2 }}>by {r.allocatedBy}</div>
+          )}
         </td>
         {isSystemAdminRole && (rem ? <td></td> : (
           <td className="mr-text-center" style={{ minWidth: 140 }}>

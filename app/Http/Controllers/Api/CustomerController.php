@@ -141,13 +141,51 @@ class CustomerController extends Controller
                 fn ($r) => array_change_key_case((array) $r, CASE_LOWER)['numberid'] ?? null
             ));
 
-            return response()->json($partners->map(function ($r) {
+            // Codes that follow the SAME rules as the customer list above:
+            // customer row, DOM category, the chosen area (and the maker's own areas).
+            $allCodes = $this->allCustomerCodes(
+                $partners->map(fn ($r) => array_change_key_case((array) $r, CASE_LOWER)['numberid'] ?? null)->all(),
+                $area,
+                $makerCodes
+            );
+
+            $rows = $partners->map(function ($r) use ($allCodes) {
                 $a = (array) $r;
-                $a['customerCode'] = \App\Services\CustomerCodeResolver::forOracleId(
-                    array_change_key_case($a, CASE_LOWER)['numberid'] ?? null
-                );
+                $nid = trim((string) (array_change_key_case($a, CASE_LOWER)['numberid'] ?? ''));
+                $primary = \App\Services\CustomerCodeResolver::forOracleId($nid);
+                $a['customerCode'] = $primary;
+
+                $codes = array_map('strval', $allCodes[$nid] ?? []);
+                if (empty($codes) && $primary !== null && $primary !== '') {
+                    $codes = [(string) $primary];
+                } elseif ($primary !== null && in_array((string) $primary, $codes, true)) {
+                    $codes = array_merge([(string) $primary], $codes);
+                }
+                $a['customerCodes'] = array_values(array_unique($codes));
                 return $a;
-            })->values());
+            })->values();
+
+            // Without the flag the list is exactly as before (other pages are unaffected).
+            if (!$request->boolean('split_codes')) {
+                return response()->json($rows);
+            }
+
+            // ?split_codes=1 (Product Selection): ONE row per customer code.
+            $split = [];
+            foreach ($rows as $a) {
+                $codes = $a['customerCodes'] ?? [];
+                if (empty($codes)) {
+                    $split[] = $a;
+                    continue;
+                }
+                foreach ($codes as $code) {
+                    $b = $a;
+                    $b['customerCode'] = (string) $code;
+                    $b['customerCodes'] = [(string) $code];
+                    $split[] = $b;
+                }
+            }
+            return response()->json($split);
         }
 
         $query = Customer::with('user');
@@ -195,6 +233,46 @@ class CustomerController extends Controller
         $customers->each(fn ($c) => $c->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($c)));
 
         return response()->json($customers);
+    }
+
+        /** NUMBERID => every distinct ORDERPARTNER.CUSTOMERSUPPLIERCODE (a customer can have more than one). */
+    /** NUMBERID => the customer's ORDERPARTNER codes that match the customer list rules (DOM + chosen area). */
+    private function allCustomerCodes(array $numberIds, string $area = '', ?array $makerCodes = null): array
+    {
+        $ids = array_values(array_unique(array_filter(
+            array_map(fn ($v) => trim((string) $v), $numberIds),
+            fn ($v) => $v !== ''
+        )));
+
+        $out = [];
+        foreach (array_chunk($ids, 900) as $chunk) {
+            try {
+                $q = DB::connection('oracle')->table('ORDERPARTNER')
+                    ->select('ORDERBUSINESSPARTNERNUMBERID', 'CUSTOMERSUPPLIERCODE')
+                    ->whereIn('ORDERBUSINESSPARTNERNUMBERID', $chunk)
+                    ->where('CUSTOMERSUPPLIERTYPE', '1')
+                    ->where('ORDERCATEGORYCODE', 'DOM')
+                    ->whereNotNull('CUSTOMERSUPPLIERCODE');
+                if ($area !== '') {
+                    $q->where('AREACODE', $area);
+                }
+                if (!empty($makerCodes)) {
+                    $q->whereIn(DB::raw('UPPER(AREACODE)'), $makerCodes);
+                }
+                $rows = $q->get();
+            } catch (\Throwable $e) {
+                continue;   // Oracle problem: the single main code is still shown
+            }
+            foreach ($rows as $r) {
+                $a = array_change_key_case((array) $r, CASE_UPPER);
+                $n = trim((string) ($a['ORDERBUSINESSPARTNERNUMBERID'] ?? ''));
+                $c = trim((string) ($a['CUSTOMERSUPPLIERCODE'] ?? ''));
+                if ($n !== '' && $c !== '') {
+                    $out[$n][$c] = true;
+                }
+            }
+        }
+        return array_map(fn ($codes) => array_map('strval', array_keys($codes)), $out);
     }
 
     /**

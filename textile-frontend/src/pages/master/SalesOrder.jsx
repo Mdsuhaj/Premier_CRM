@@ -42,6 +42,7 @@ const PARTIAL_WINDOW_HOURS = 48;
 
 // Approver's drill-downs.
 const SYSADMIN_VIEWS = [
+  { id: "all", label: "All" },
   // Pending Final Approval and Rejected Orders live HERE (Order Details),
   // not on the Order List page.
   { id: "pending_final_approval", label: "Pending Final Approval" },
@@ -60,6 +61,7 @@ const ALL_DATE_VIEWS = [];
 
 // Checker's drill-downs — match Checker's stat cards on Marketing Review.
 const ADMIN_VIEWS = [
+  { id: "all", label: "All" },
   { id: "today_inquiries", label: "Today's Inquiries" },
   { id: "pending_allocation", label: "Pending Allocation" },
   { id: "full_allocation", label: "Full Allocation" },
@@ -272,7 +274,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
         // Only orders placed today. Views that must also list orders nobody
         // has allocated to yet ask the server to include those lines too.
         params.order_date = today;
-        if (["today_inquiries", "pending_allocation", "available_stock"].includes(view)) {
+        if (["all", "today_inquiries", "pending_allocation", "available_stock"].includes(view)) {
           params.include_untouched = 1;
         }
       }
@@ -504,7 +506,9 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
     return <span style={{ background: bg, color, border: `1px solid ${color}33`, padding: "3px 12px", borderRadius: 20, fontSize: 11.5, fontWeight: 700 }}>{label}</span>;
   };
   const rowStatusBadge = (row) =>
-    (isSysAdminStyleView || view === "awaiting_approval") ? statusBadge(row.status) : stockPositionBadge(row);
+    (isSysAdminStyleView || view === "awaiting_approval" || (view === "all" && isSystemAdminRole))
+      ? statusBadge(row.status)
+      : stockPositionBadge(row);
 
   const busyList = showExpired ? expiredLoading : loading;
 

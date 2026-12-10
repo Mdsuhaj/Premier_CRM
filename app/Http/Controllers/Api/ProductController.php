@@ -104,10 +104,7 @@ class ProductController extends Controller
 
             $base = DB::connection('oracle')
                 ->table('PRODUCT as p')
-                ->join('FULLITEMKEYDECODER as f', function ($join) {
-                    $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
-                        ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
-                })
+                ->join('FULLITEMKEYDECODER as f', fn($join) => \App\Support\OracleItemJoin::productToDecoder($join))
                 ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)   // NEW
                 ->whereNull('p.FINALDATE');   // hide products whose production has stopped
 
@@ -156,12 +153,30 @@ class ProductController extends Controller
             $nameExclude = (bool) $request->query('name_exclude', 0);
             $this->applyNameTerms($base, $nameTerms, $nameExclude);
 
+            // Light copy used only for counting (no sort-helper regex columns) - same rows, cheaper to count.
+            $countBase = clone $base;
+            $countBase->select(
+                'p.ABSUNIQUEID as id',
+                'p.FIRSTUSERGRPCODE as type_code',
+                'f.SUBCODE01 as sort_no',
+                'f.SUBCODE08 as shade_no',
+                'f.SHORTDESCRIPTION as name'
+            )->distinct();
+
             $base->select(
                 'p.ABSUNIQUEID as id',
                 'p.FIRSTUSERGRPCODE as type_code',
                 'f.SUBCODE01 as sort_no',
                 'f.SUBCODE08 as shade_no',
                 'f.SHORTDESCRIPTION as name',
+                'f.ORDERITEMCODE as order_item_code',
+                'f.SUBCODE02 as sc02',
+                'f.SUBCODE03 as sc03',
+                'f.SUBCODE04 as sc04',
+                'f.SUBCODE05 as sc05',
+                'f.SUBCODE06 as sc06',
+                'f.SUBCODE07 as sc07',
+                'f.ABSUNIQUEID as decoder_id',
                 // Sort helpers: numeric shades (1, 2 ... 650) first, then the other shades.
                 DB::raw($this->shadeRankSql('f.SUBCODE08') . ' AS shade_rank'),
                 DB::raw($this->shadeNumSql('f.SUBCODE08') . ' AS shade_num')
@@ -172,28 +187,46 @@ class ProductController extends Controller
                 'oracle_products_total_' . md5(json_encode([$type, $search, $sortShade, 'itype4', 'fd1', $nameTerms, $nameExclude])),
                 300,
                 fn() => DB::connection('oracle')
-                    ->table(DB::raw('(' . $base->toSql() . ') cnt'))
-                    ->mergeBindings($base)
+                    ->table(DB::raw('(' . $countBase->toSql() . ') cnt'))
+                    ->mergeBindings($countBase)
                     ->count()
             );
 
-            $rows = (clone $base)
-                ->orderBy('f.SUBCODE01')
-                ->orderByRaw('shade_rank')
-                ->orderByRaw('shade_num')
-                ->orderBy('f.SUBCODE08')
-                ->orderBy('p.ABSUNIQUEID')
-                ->offset(($page - 1) * $perPage)
-                ->limit($perPage)
-                ->get();
+            // The page of rows is cached too (5 min), so reopening a tab / paging back is instant.
+            $rows = Cache::remember(
+                'oracle_products_rows_' . md5(json_encode([$type, $search, $sortShade, 'itype4v3', 'fd1', $nameTerms, $nameExclude, $page, $perPage])),
+                300,
+                fn() => (clone $base)
+                    ->orderBy('f.SUBCODE01')
+                    ->orderByRaw('shade_rank')
+                    ->orderByRaw('shade_num')
+                    ->orderBy('f.SUBCODE08')
+                    ->orderBy('p.ABSUNIQUEID')
+                    ->orderBy('f.ABSUNIQUEID')
+                    ->offset(($page - 1) * $perPage)
+                    ->limit($perPage)
+                    ->get()
+            );
 
-            $products = $rows->map(function ($r) use ($typeMap) {
+            // one row per RowKey (same product name can repeat with different sub-codes)
+            $products = $rows->unique(fn($r) => md5(implode('|', [$r->id, $r->type_code, $r->sort_no, $r->shade_no, $r->name])))->values()->map(function ($r) use ($typeMap) {
                 return [
                     'Id' => $r->id,
                     'RowKey' => md5(implode('|', [$r->id, $r->type_code, $r->sort_no, $r->shade_no, $r->name])),
                     'SortNo' => $r->sort_no,
                     'ShadeNo' => $r->shade_no,
                     'Name' => $r->name,
+                    'ItemCode' => $r->order_item_code !== null ? trim((string) $r->order_item_code) : null,
+                    'SubCodes' => [
+                        'SUBCODE01' => $r->sort_no,
+                        'SUBCODE02' => $r->sc02,
+                        'SUBCODE03' => $r->sc03,
+                        'SUBCODE04' => $r->sc04,
+                        'SUBCODE05' => $r->sc05,
+                        'SUBCODE06' => $r->sc06,
+                        'SUBCODE07' => $r->sc07,
+                        'SUBCODE08' => $r->shade_no,
+                    ],
                     'SubType' => $typeMap[$r->type_code] ?? null,
                     'Status' => 'active',
                 ];
@@ -296,10 +329,7 @@ class ProductController extends Controller
 
         $base = DB::connection('oracle')
             ->table('PRODUCT as p')
-            ->join('FULLITEMKEYDECODER as f', function ($join) {
-                $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
-                    ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
-            })
+            ->join('FULLITEMKEYDECODER as f', fn($join) => \App\Support\OracleItemJoin::productToDecoder($join))
             ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)
             ->whereNull('p.FINALDATE')
             ->where('p.FIRSTUSERGRPCODE', $code);
@@ -311,10 +341,14 @@ class ProductController extends Controller
             $base->whereRaw('UPPER(f.SHORTDESCRIPTION) LIKE ?', ['%' . strtoupper($tok) . '%']);
         }
 
-        $rows = $base
-            ->select(DB::raw('TRIM(f.SUBCODE01) AS sort_no'), DB::raw('TRIM(f.SUBCODE08) AS shade_no'))
-            ->distinct()
-            ->get();
+        $rows = Cache::remember(
+            'oracle_filter_opts_' . md5(json_encode([$code, trim((string) $request->query('name_terms', '')), (int) $request->query('name_exclude', 0), trim((string) $request->query('search', '')), 'itype4', 'fd1'])),
+            600,
+            fn() => $base
+                ->select(DB::raw('TRIM(f.SUBCODE01) AS sort_no'), DB::raw('TRIM(f.SUBCODE08) AS shade_no'))
+                ->distinct()
+                ->get()
+        );
 
         $sortNos = [];
         $shades = [];
@@ -378,10 +412,7 @@ class ProductController extends Controller
         // ── 2. Oracle catalog for this type (same join as index()'s oracle branch) ──
         $oracleBase = DB::connection('oracle')
             ->table('PRODUCT as p')
-            ->join('FULLITEMKEYDECODER as f', function ($join) {
-                $join->on('f.ITEMTYPECODE', '=', 'p.ITEMTYPECODE')
-                    ->on('f.SUBCODE01', '=', 'p.SUBCODE01');
-            })
+            ->join('FULLITEMKEYDECODER as f', fn($join) => \App\Support\OracleItemJoin::productToDecoder($join))
             ->whereIn(DB::raw('TRIM(f.ITEMTYPECODE)'), self::ALLOWED_ITEM_TYPES)   // NEW
             ->whereNull('p.FINALDATE')   // hide products whose production has stopped
             ->where('p.FIRSTUSERGRPCODE', $code);
