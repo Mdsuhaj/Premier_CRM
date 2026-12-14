@@ -29,9 +29,9 @@
 // Needs the updated AllocationController@list (order_date, include_untouched
 // params; inquiryDate + firstAllocatedAt in the response). Without it the
 // page still loads, but the "today" filter falls back to the old behaviour.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useRef, useCallback, Fragment } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Search, Shirt, Layers, Briefcase, Ruler, LayoutGrid, Pencil } from "lucide-react";
+import { Search, Shirt, Layers, Briefcase, Ruler, LayoutGrid, Pencil, ChevronRight, ChevronDown } from "lucide-react";
 import Layout from "../../components/AppLayout";
 import { useTheme } from "../../ThemeContext";
 import { getG } from "../../theme";
@@ -103,6 +103,7 @@ const CLOTH_GROUPS = [
 ];
 
 const normalize = (v) => (v ?? "").toString().trim().toLowerCase().replace(/\s+/g, " ");
+const enquiryNoOf = (code) => String(code ?? "").replace(/^([A-Za-z0-9]+-\d+)-\d+$/, "$1");
 
 const UOM_LABEL_OVERRIDES = { Meter: "Mtr", Box: "Cases" };
 // Total on top; for 50/100-pcs orders the split is listed underneath (same look as Marketing Review).
@@ -169,6 +170,26 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
   const [error, setError] = useState("");
   const [ok, setOk] = useState("");
   const [busyIds, setBusyIds] = useState(() => new Set());
+  const [expanded, setExpanded] = useState({});
+  const toggleExpand = (key) =>
+    setExpanded((p) => {
+      const isOpen = p[key] ?? autoOpen;
+      if (autoOpen) return { ...p, [key]: !isOpen };   // Pending Final Approval / Edit Allocation: groups stay independent
+      return isOpen ? {} : { [key]: true };            // other views: opening one closes the others
+    });  // In the two views that have per-product buttons, groups start open.
+  const autoOpen = view === "pending_final_approval" || view === "edit_allocation";
+
+  // Height of the main table header, so the dropdown's own header sticks right below it.
+  const [headH, setHeadH] = useState(42);
+  const headRO = useRef(null);
+  const theadRef = useCallback((el) => {
+    if (headRO.current) { headRO.current.disconnect(); headRO.current = null; }
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => setHeadH(Math.round(el.getBoundingClientRect().height) || 42);
+    measure();
+    headRO.current = new ResizeObserver(measure);
+    headRO.current.observe(el);
+  }, []);
 
   // ── Edit Allocation (Approver only) ──
   const [editingRows, setEditingRows] = useState(() => new Set());
@@ -465,6 +486,44 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
     // eslint-disable-next-line
   }, [source, view, activeType, subTypeByCode, orderItemCodeByCode, search, showExpired, todayOnly]);
 
+  const grouped = useMemo(() => {
+    const map = new Map();
+    visible.forEach((r) => {
+      const key = r.groupRef ? `g:${r.groupRef}` : `s:${r.allocationId}`;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(r);
+    });
+    const num = (v) => parseFloat(String(v ?? "").replace(/[^\d.]/g, "")) || 0;
+    const sum = (arr, f) => arr.reduce((s, m) => s + (Number(f(m)) || 0), 0);
+
+    const out = [...map.entries()].map(([key, mem]) => {
+      const members = [...mem].sort((a, b) => (a.allocationId || 0) - (b.allocationId || 0));
+      const base = members[0];
+      if (members.length === 1) {
+        return { ...base, key, members, isGroup: false, sortId: base.allocationId || 0 };
+      }
+      const statuses = [...new Set(members.map((m) => m.status))];
+      return {
+        ...base,
+        key, members, isGroup: true,
+        sortId: Math.max(...members.map((m) => m.allocationId || 0)),
+        orderNo: enquiryNoOf(orderNoOf(base)),
+        uomText: [...new Set(members.map(uomOf).filter(Boolean))].map(uomLabel).join(", "),
+        requestedQty: sum(members, (m) => m.requestedQty),
+        allocatedQty: sum(members, (m) => m.allocatedQty),
+        qty50: sum(members, (m) => m.qty50), qty100: sum(members, (m) => m.qty100),
+        alloc50: sum(members, (m) => m.alloc50), alloc100: sum(members, (m) => m.alloc100),
+        isSplit: members.some((m) => m.isSplit),
+        totalMtr: members.reduce((s, m) => s + (Number(m.totalMtr) > 0 ? Number(m.totalMtr) : num(meterOf(m))), 0),
+        meters: "",
+        erpStatus: members.every((m) => erpStatusOf(m) === "erp_so_created") ? "erp_so_created" : "not_transferred",
+        status: statuses.length === 1 ? statuses[0] : "mixed",
+      };
+    });
+    return out.sort((a, b) => b.sortId - a.sortId);
+    // eslint-disable-next-line
+  }, [visible]);
+
   const totalValueSum = useMemo(() => rows.reduce((a, r) => a + (r.totalValue || 0), 0), [rows]);
   const totalAvailableSum = useMemo(() => {
     const seen = new Map();
@@ -488,6 +547,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
       approved: { bg: "rgba(46,122,114,0.12)", color: "#1E7B4D", label: "Approved" },
       rejected: { bg: "rgba(178,58,58,0.12)", color: "#B23A3A", label: "Lost" },
       cancelled: { bg: "rgba(178,58,58,0.12)", color: "#B23A3A", label: "Rejected" },
+      mixed: { bg: "rgba(91,155,217,0.14)", color: "#2E6B9E", label: "Mixed" },
     };
     const st = map[status] || { bg: "rgba(140,150,163,0.12)", color: "#526073", label: status || "—" };
     return <span style={{ background: st.bg, color: st.color, border: `1px solid ${st.color}33`, padding: "3px 12px", borderRadius: 20, fontSize: 11.5, fontWeight: 700 }}>{st.label}</span>;
@@ -511,6 +571,86 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
       : stockPositionBadge(row);
 
   const busyList = showExpired ? expiredLoading : loading;
+
+  const outerColCount =
+    5 +
+    (!isRejectedView ? 2 : 0) +
+    (!isSysAdminStyleView || view === "edit_allocation" ? 1 : 0) +
+    (isSysAdminStyleView ? 1 : 0);
+
+  const subThSticky = { ...S.subTh, position: "sticky", top: headH, zIndex: 1 };
+
+  const renderDropdownRow = (r, i) => {
+    const busy = busyIds.has(r.allocationId);
+    const canReject = r.status === "pending" && !busy;
+    const editing = view === "edit_allocation" && editingRows.has(r.allocationId);
+
+    return (
+      <tr key={r.allocationId} style={{ background: i % 2 ? "#F8FBFE" : "#FFFFFF", borderTop: "1px solid rgba(46,122,114,0.08)" }}>
+        <td style={{ ...S.subTd, color: themeG.textSub, whiteSpace: "nowrap" }}>{i + 1}</td>
+        <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>
+          <span style={S.shadePill}>{r.shadeNo || "—"}</span>
+        </td>
+        <td style={{ ...S.subTd, lineHeight: 1.35, wordBreak: "break-word" }}>{r.productName}</td>
+        <td style={{ ...S.subTd, lineHeight: 1.35, wordBreak: "break-word" }}>{productCodeOf(r)}</td>
+        <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>{uomOf(r) ? uomLabel(uomOf(r)) : "—"}</td>
+        {(!isSysAdminStyleView || view === "edit_allocation") && (
+          <td style={{ ...S.subTd, whiteSpace: "nowrap" }}><SplitQty total={r.requestedQty ?? "—"} a50={r.qty50} a100={r.qty100} split={r.isSplit} /></td>
+        )}
+        <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>
+          {editing ? (
+            <input type="number" min={0} max={r.requestedQty || undefined}
+              value={(editQtyInputs[r.allocationId] ?? r.allocatedQty ?? 0) === 0 ? "" : (editQtyInputs[r.allocationId] ?? r.allocatedQty ?? 0)}
+              placeholder="0" onChange={(e) => setEditQty(r, e.target.value)} style={S.editInput} />
+          ) : (
+            <SplitQty total={r.allocatedQty} a50={r.alloc50} a100={r.alloc100} split={r.isSplit} />
+          )}
+        </td>
+        <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>
+          {editing ? (
+            <input type="text" placeholder="e.g. 5M" value={editMeterInputs[r.allocationId] ?? ""}
+              onChange={(e) => setEditMeterInputs((s) => ({ ...s, [r.allocationId]: e.target.value }))}
+              style={{ ...S.editInput, textAlign: "center" }} />
+          ) : (totalMtrOf(r) || "—")}
+        </td>
+        <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>{rowStatusBadge(r)}</td>
+
+        {view === "pending_final_approval" && (
+          <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>
+            <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+              <button onClick={() => handleCancel(r)}
+                data-confirm="Mark this order as a Sale Loss? It will be removed from Sales Order." data-confirm-title="Sale Loss"
+                disabled={busy} title="Cancel this order and log it in Sales Loss Report"
+                style={{ ...S.actionBtnReject, ...(busy ? S.actionBtnDisabled : {}) }}>Sale Loss</button>
+              <button onClick={() => handleReject(r)}
+                data-confirm="Reject this order? It will move to the Reject page." data-confirm-title="Reject Order"
+                disabled={!canReject}
+                title={r.status === "pending" ? "Reject this order" : "Only a Pending order can be rejected"}
+                style={{ ...S.actionBtnCancel, ...(canReject ? {} : S.actionBtnDisabled) }}>Reject</button>
+            </div>
+          </td>
+        )}
+        {view === "edit_allocation" && (
+          <td style={{ ...S.subTd, whiteSpace: "nowrap" }}>
+            {editing ? (
+              <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+                <button onClick={() => approveEdit(r)} disabled={savingEditId === r.allocationId}
+                  style={{ ...S.actionBtnApprove, ...(savingEditId === r.allocationId ? S.actionBtnDisabled : {}) }}>
+                  {savingEditId === r.allocationId ? "Submitting…" : "Submit"}
+                </button>
+                <button onClick={() => cancelEdit(r)} disabled={savingEditId === r.allocationId}
+                  style={{ ...S.actionBtnCancel, ...(savingEditId === r.allocationId ? S.actionBtnDisabled : {}) }}>Cancel</button>
+              </div>
+            ) : (
+              <button onClick={() => startEdit(r)} style={S.actionBtnEdit}>
+                <Pencil size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />Edit
+              </button>
+            )}
+          </td>
+        )}
+      </tr>
+    );
+  };
 
   return (
     <Shell pageTitle={embedded ? "Sales Order" : "Today's Orders"}>
@@ -618,7 +758,7 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
                 {visible.map((r, i) => (
                   <tr key={r.allocationId}>
                     <td style={S.td}>{i + 1}</td>
-                    <td style={{ ...S.td, fontWeight: 600 }}>{r.orderNo}</td>
+                    <td style={{ ...S.td, fontWeight: 600 }}>{enquiryNoOf(r.orderNo)}</td>
                     <td style={S.td}>{r.customerName}<div style={{ fontSize: 11, color: themeG.textSub }}>{r.customerCode}</div></td>
                     <td style={S.td}>{r.district || "—"}</td>
                     <td style={S.td}>{r.productCode}</td>
@@ -634,125 +774,83 @@ export default function SalesOrder({ embedded = false, forcedView = null } = {})
             </table>
           ) : (
             <table style={S.table}>
-              <thead>
+              <thead ref={theadRef}>
                 <tr>
                   <th style={S.th}>S.No</th>
                   <th style={S.th}>Enquiry No</th>
                   {!isRejectedView && (<><th style={S.th}>Customer</th><th style={S.th}>Customer Code</th></>)}
-                  <th style={S.th}>Product</th>
-                  {(isEditAlloc || isRejectedView) && <th style={S.th}>Product Code</th>}
                   <th style={S.th}>UOM</th>
-                  {!isEditAlloc && !isRejectedView && <th style={S.th}>Product Code</th>}
                   {(!isSysAdminStyleView || view === "edit_allocation") && <th style={S.th}>Requested Qty</th>}
                   <th style={S.th}>Allocated Qty</th>
                   <th style={S.th}>Mtr</th>
                   {isSysAdminStyleView && <th style={S.th}>ERP SO Status</th>}
-                  <th style={S.th}>Status</th>
-                  {(view === "pending_final_approval" || view === "edit_allocation") && <th style={S.th}>Actions</th>}
                 </tr>
               </thead>
               <tbody>
-                {visible.map((r, idx) => {
-                  const busy = busyIds.has(r.allocationId);
-                  const canReject = r.status === "pending" && !busy;
+                {grouped.map((g, idx) => {
+                  const open = expanded[g.key] ?? autoOpen;
                   return (
-                    <tr key={r.allocationId}>
-                      <td style={S.td}>{idx + 1}</td>
-                      <td style={S.td}>{orderNoOf(r) || "—"}</td>
-                      {!isRejectedView && (
-                        <>
-                          <td style={{ ...S.td, fontWeight: 700, color: themeG.accent }}>{r.customerName}</td>
-                          <td style={S.td}>{r.customerCode}</td>
-                        </>
-                      )}
-                      <td style={S.td}>{r.productName}</td>
-                      {(isEditAlloc || isRejectedView) && <td style={S.td}>{productCodeOf(r)}</td>}
-                      <td style={S.td}>{uomOf(r) ? uomLabel(uomOf(r)) : "—"}</td>
-                      {!isEditAlloc && !isRejectedView && <td style={S.td}>{productCodeOf(r)}</td>}
-                      {(!isSysAdminStyleView || view === "edit_allocation") && <td style={S.td}><SplitQty total={r.requestedQty ?? "—"} a50={r.qty50} a100={r.qty100} split={r.isSplit} /></td>}
-                      <td style={S.td}>
-                        {view === "edit_allocation" && editingRows.has(r.allocationId) ? (
-                          <input
-                            type="number" min={0} max={r.requestedQty || undefined}
-                            value={
-                              (editQtyInputs[r.allocationId] ?? r.allocatedQty ?? 0) === 0
-                                ? ""
-                                : (editQtyInputs[r.allocationId] ?? r.allocatedQty ?? 0)
-                            }
-                            placeholder="0"
-                            onChange={(e) => setEditQty(r, e.target.value)}
-                            style={S.editInput}
-                          />
-                        ) : (
-                          <SplitQty total={r.allocatedQty} a50={r.alloc50} a100={r.alloc100} split={r.isSplit} />
-                        )}
-                      </td>
-                      <td style={S.td}>
-                        {view === "edit_allocation" && editingRows.has(r.allocationId) ? (
-                          <input
-                            type="text" placeholder="e.g. 5M"
-                            value={editMeterInputs[r.allocationId] ?? ""}
-                            onChange={(e) => setEditMeterInputs((s) => ({ ...s, [r.allocationId]: e.target.value }))}
-                            style={{ ...S.editInput, textAlign: "center" }}
-                          />
-                        ) : (
-                          totalMtrOf(r) || "—"
-                        )}
-                      </td>
-                      {isSysAdminStyleView && <td style={S.td}>{erpStatusBadge(r)}</td>}
-                      <td style={S.td}>{rowStatusBadge(r)}</td>
-                      {view === "pending_final_approval" && (
+                    <Fragment key={g.key}>
+                      <tr>
                         <td style={S.td}>
-                          <div style={{ display: "flex", gap: 6 }}>
-                            <button
-                              onClick={() => handleCancel(r)}
-                              data-confirm="Mark this order as a Sale Loss? It will be removed from Sales Order." data-confirm-title="Sale Loss"
-                              disabled={busy}
-                              title="Cancel this order and log it in Sales Loss Report"
-                              style={{ ...S.actionBtnReject, ...(busy ? S.actionBtnDisabled : {}) }}
-                            >
-                              Sale Loss
-                            </button>
-                            <button
-                              onClick={() => handleReject(r)}
-                              data-confirm="Reject this order?" data-confirm-title="Reject Order"
-                              disabled={!canReject}
-                              title={r.status === "pending" ? "Reject this order" : "Only a Pending order can be rejected"}
-                              style={{ ...S.actionBtnCancel, ...(canReject ? {} : S.actionBtnDisabled) }}
-                            >
-                              Reject
-                            </button>
+                          <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "flex-start", gap: 6, minWidth: 56 }}>
+                            <span style={{ minWidth: 22, textAlign: "right" }}>{idx + 1}</span>
+                            {g.isGroup && (
+                              <span title={`${g.members.length} products`} style={S.countBadge}>{g.members.length}</span>
+                            )}
                           </div>
                         </td>
-                      )}
-                      {view === "edit_allocation" && (
-                        <td style={S.td}>
-                          {editingRows.has(r.allocationId) ? (
-                            <div style={{ display: "flex", gap: 6 }}>
-                              <button
-                                onClick={() => approveEdit(r)}
-                                disabled={savingEditId === r.allocationId}
-                                style={{ ...S.actionBtnApprove, ...(savingEditId === r.allocationId ? S.actionBtnDisabled : {}) }}
-                              >
-                                {savingEditId === r.allocationId ? "Submitting…" : "Submit"}
-                              </button>
-                              <button
-                                onClick={() => cancelEdit(r)}
-                                disabled={savingEditId === r.allocationId}
-                                style={{ ...S.actionBtnCancel, ...(savingEditId === r.allocationId ? S.actionBtnDisabled : {}) }}
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button onClick={() => startEdit(r)} style={S.actionBtnEdit}>
-                              <Pencil size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
-                              Edit
+                        <td style={{ ...S.td, fontWeight: 700, color: themeG.accent }}>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <button type="button" onClick={() => toggleExpand(g.key)} aria-expanded={open}
+                              aria-label={open ? "Hide products" : "Show products"} style={S.arrowBtn}>
+                              {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                             </button>
-                          )}
+                            <span>{g.isGroup ? g.orderNo : (enquiryNoOf(orderNoOf(g)) || "—")}</span>
+                          </div>
                         </td>
+                        {!isRejectedView && (
+                          <>
+                            <td style={{ ...S.td, fontWeight: 700, color: themeG.accent }}>{g.customerName}</td>
+                            <td style={S.td}>{g.customerCode}</td>
+                          </>
+                        )}
+                        <td style={S.td}>{g.isGroup ? (g.uomText || "—") : (uomOf(g) ? uomLabel(uomOf(g)) : "—")}</td>
+                        {(!isSysAdminStyleView || view === "edit_allocation") && (
+                          <td style={S.td}><SplitQty total={g.requestedQty ?? "—"} a50={g.qty50} a100={g.qty100} split={g.isSplit} /></td>
+                        )}
+                        <td style={S.td}><SplitQty total={g.allocatedQty} a50={g.alloc50} a100={g.alloc100} split={g.isSplit} /></td>
+                        <td style={S.td}>{totalMtrOf(g) || "—"}</td>
+                        {isSysAdminStyleView && <td style={S.td}>{erpStatusBadge(g)}</td>}
+                      </tr>
+                      {open && (
+                        <tr style={{ background: "#F4F8FC" }}>
+                          <td colSpan={outerColCount} style={{ padding: "10px 14px 14px", borderBottom: `1px solid ${themeG.border}` }}>
+                            <div style={{ border: "1px solid rgba(31,58,99,0.30)", borderRadius: 12, overflow: "clip", background: "#FFFFFF", boxShadow: "0 2px 10px rgba(31,58,99,0.08)" }}>
+                              <table style={{ width: "100%", minWidth: 900, borderCollapse: "collapse" }}>
+                                <thead>
+                                  <tr>
+                                    <th style={subThSticky}>#</th>
+                                    <th style={subThSticky}>Shade No</th>
+                                    <th style={subThSticky}>Product</th>
+                                    <th style={subThSticky}>Product Code</th>
+                                    <th style={subThSticky}>UOM</th>
+                                    {(!isSysAdminStyleView || view === "edit_allocation") && <th style={subThSticky}>Requested Qty</th>}
+                                    <th style={subThSticky}>Allocated Qty</th>
+                                    <th style={subThSticky}>Mtr</th>
+                                    <th style={subThSticky}>Status</th>
+                                    {(view === "pending_final_approval" || view === "edit_allocation") && <th style={subThSticky}>Actions</th>}
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {g.members.map((m, i) => renderDropdownRow(m, i))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </td>
+                        </tr>
                       )}
-                    </tr>
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -815,7 +913,7 @@ function buildStyles(themeG) {
 
     card: { background: themeG.card, border: `1px solid ${themeG.border}`, borderRadius: 14, overflow: "hidden", boxShadow: "0 4px 16px rgba(15,33,56,0.06)" },
     tableScroll: { overflowX: "auto", overflowY: "auto", maxHeight: 460 },
-    table: { width: "100%", minWidth: 1180, tableLayout: "auto", borderCollapse: "collapse" },
+    table: { width: "100%", minWidth: 1100, tableLayout: "auto", borderCollapse: "collapse" },
     th: { textAlign: "center", fontSize: 10.5, color: "#FFFFFF", background: "#1F3A63", padding: "10px 16px", borderBottom: `1px solid ${themeG.border}`, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700, position: "sticky", top: 0, zIndex: 1, whiteSpace: "nowrap" },
     td: { padding: "10px 16px", fontSize: 13, color: themeG.textMain, borderBottom: `1px solid ${themeG.border}`, textAlign: "center", whiteSpace: "nowrap" },
     actionBtnReject: { padding: "5px 12px", borderRadius: 7, border: "1px solid rgba(178,58,58,0.35)", background: "rgba(178,58,58,0.08)", color: "#B23A3A", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: FONT, whiteSpace: "nowrap" },
@@ -825,6 +923,11 @@ function buildStyles(themeG) {
     actionBtnApprove: { padding: "5px 12px", borderRadius: 7, border: "1px solid rgba(28,122,75,0.35)", background: "rgba(28,122,75,0.08)", color: "#1C7A4B", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: FONT, whiteSpace: "nowrap" },
     editInput: { width: 76, padding: "5px 8px", borderRadius: 7, border: `1px solid ${themeG.border}`, background: themeG.card, color: themeG.textMain, fontFamily: FONT, fontSize: 13, outline: "none" },
     empty: { padding: 50, textAlign: "center", fontSize: 14, color: themeG.textSub },
+    countBadge: { minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: "#5B9BD9", color: "#fff", fontSize: 11, fontWeight: 700, display: "inline-flex", alignItems: "center", justifyContent: "center" },
+    arrowBtn: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: 22, height: 22, padding: 0, borderRadius: 6, border: "1px solid rgba(91,155,217,0.20)", background: "rgba(216,230,243,0.22)", color: "#5B9BD9", cursor: "pointer" },
+    shadePill: { display: "inline-block", padding: "3px 11px", borderRadius: 20, background: "#EEF4FB", border: "1px solid rgba(31,58,99,0.18)", color: "#1F3A63", fontWeight: 700, fontSize: 12, letterSpacing: "0.02em" },
+    subTh: { fontSize: 10.5, padding: "10px 8px", textTransform: "uppercase", letterSpacing: "0.07em", fontWeight: 700, color: "#FFFFFF", background: "#294e86", fontFamily: FONT, textAlign: "center", whiteSpace: "nowrap", borderBottom: "1px solid rgba(255,255,255,0.15)" },
+    subTd: { fontSize: 12.5, padding: "10px 8px", fontFamily: FONT, textAlign: "center", verticalAlign: "middle", color: themeG.textMain },
     alertError: { marginBottom: 18, background: "rgba(178,58,58,0.08)", border: "1px solid rgba(178,58,58,0.25)", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#B23A3A" },
     alertOk: { marginBottom: 18, background: "rgba(46,122,114,0.08)", border: "1px solid rgba(46,122,114,0.25)", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#1E7B4D" },
   };

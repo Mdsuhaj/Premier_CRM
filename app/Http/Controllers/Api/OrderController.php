@@ -176,6 +176,11 @@ class OrderController extends Controller
             }
         });
 
+        $orders->each(function ($o) {
+            $picked = trim((string) (($o->OrderDetails['CustomerCode'] ?? '')));
+            $o->setAttribute('CustomerCodeShown', $picked !== '' ? $picked : ($o->customer->ErpCode ?? null));
+        });
+
         if ($request->boolean('with_allocation') && $orders->isNotEmpty()) {
             $lines = DB::table('sale_order_line')
                 ->whereIn('CrmOrderId', $orders->pluck('Id'))
@@ -231,6 +236,9 @@ class OrderController extends Controller
         if ($order->customer) {
             $order->customer->setAttribute('ErpCode', \App\Services\CustomerCodeResolver::forCustomer($order->customer));
         }
+
+        $pickedCode = trim((string) (($order->OrderDetails['CustomerCode'] ?? '')));
+        $order->setAttribute('CustomerCodeShown', $pickedCode !== '' ? $pickedCode : ($order->customer->ErpCode ?? null));
 
         return response()->json($order);
     }
@@ -554,6 +562,8 @@ class OrderController extends Controller
                 $pricePerUnit = (float) ($product->Price ?? 0);
 
                 $details = $this->endUserOptionDetails(array_merge($item, ['deliveryPoint' => $v['deliveryPoint'] ?? null]));
+                $details['GroupRef'] = $cartRef;
+                $details['CartRef']  = $cartRef;
                 if (!empty($item['piecesOfLength'])) {
                     $details['PiecesOfLength'] = $item['piecesOfLength'];
                 }
@@ -594,6 +604,7 @@ class OrderController extends Controller
                 }
 
                 $order = $this->createOrderWithUniqueCode([
+                    '_CartRef' => $cartRef,
                     '_AreaCode' => $this->resolveAreaCode($v['areaCode'] ?? null, $orderCustomer),
                     'CustomerId' => $orderCustomer->Id,
                     'ProductId' => $product->Id,
@@ -736,6 +747,7 @@ class OrderController extends Controller
                 }
 
                 $order = $this->createOrderWithUniqueCode([
+                    '_CartRef' => $cartRef,
                     '_AreaCode' => $this->resolveAreaCode(null, $customer),
                     'CustomerId' => $customer->Id,
                     'ProductId' => $product->Id,
@@ -919,6 +931,7 @@ class OrderController extends Controller
                 $details['CustomerName'] = $customer->Name;
 
                 $created[] = $this->createOrderWithUniqueCode([
+                    '_CartRef' => $cartRef,
                     '_AreaCode' => $areaCode,
                     'CustomerId' => $customer->Id,
                     'ProductId' => $product->Id,
@@ -2198,17 +2211,38 @@ class OrderController extends Controller
      * directly, so this protection is universal instead of being re-added
      * ad hoc wherever a new order-creation code path shows up.
      */
+    /** per-request: cart ref => ['base' => 'TNM-0422', 'n' => 1] */
+    private array $cartCodes = [];
+
     private function createOrderWithUniqueCode(array $attributes, int $maxAttempts = 5): Order
     {
         $areaCode = $attributes['_AreaCode'] ?? null;
-        unset($attributes['_AreaCode']);
+        $cartRef  = $attributes['_CartRef'] ?? null;
+        unset($attributes['_AreaCode'], $attributes['_CartRef']);
         if ($areaCode && $areaCode !== 'NA' && $this->ordersHaveAreaCode()) {
             $attributes['AreaCode'] = strtoupper((string) $areaCode);
         }
+
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            $attributes['Code'] = $this->generateOrderCode($areaCode);
+            // First product of a cart takes the next running number (TNM-0422).
+            // The other products of the SAME cart reuse it with a suffix
+            // (TNM-0422-2, -3 ...) because Orders.Code must stay unique.
+            $follower = $cartRef && isset($this->cartCodes[$cartRef]);
+            if ($follower) {
+                $n = $this->cartCodes[$cartRef]['n'] + 1;
+                $attributes['Code'] = $this->cartCodes[$cartRef]['base'] . '-' . $n;
+            } else {
+                $attributes['Code'] = $this->generateOrderCode($areaCode);
+            }
+
             try {
-                return Order::create($attributes);
+                $order = Order::create($attributes);
+                if ($cartRef) {
+                    $this->cartCodes[$cartRef] = $follower
+                        ? ['base' => $this->cartCodes[$cartRef]['base'], 'n' => $n]
+                        : ['base' => $attributes['Code'], 'n' => 1];
+                }
+                return $order;
             } catch (\Illuminate\Database\QueryException $e) {
                 $isDuplicateCode = str_contains($e->getMessage(), 'UQ_Orders_Code')
                     || str_contains($e->getMessage(), 'Orders_Code')
@@ -2216,13 +2250,9 @@ class OrderController extends Controller
                 if (!$isDuplicateCode || $attempt >= $maxAttempts) {
                     throw $e;
                 }
-                // Brief random backoff so two racing requests don't just
-                // immediately collide again on their very next attempt.
                 usleep(random_int(15000, 60000));
             }
         }
-        // Unreachable — the loop above always either returns or throws —
-        // but keeps static analysis happy about a guaranteed return type.
         throw new \RuntimeException('Failed to generate a unique order code.');
     }
 

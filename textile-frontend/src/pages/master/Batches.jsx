@@ -297,6 +297,10 @@ const truncateWords = (text, limit = PRODUCT_TEXT_WORD_LIMIT) => {
   return words.length > limit ? `${words.slice(0, limit).join(" ")}...` : s;
 };
 
+// Products of one cart are stored as 07-0060, 07-0060-2, 07-0060-3 ...
+// (Orders.Code must be unique). The user only ever sees the enquiry number: 07-0060.
+const enquiryNoOf = (code) => String(code ?? "").replace(/^([A-Za-z0-9]+-\d+)-\d+$/, "$1");
+
 export default function Batches() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -386,8 +390,7 @@ export default function Batches() {
             productId: p.productId,
             customerId: c.customerId,
             orderId: c.orderId || null,
-            orderNo: c.orderNo || `${p.code}/${c.code}`,
-            // Product Code column shows Oracle's exact ORDERITEMCODE
+            orderNo: enquiryNoOf(c.orderNo) || `${p.code}/${c.code}`,            // Product Code column shows Oracle's exact ORDERITEMCODE
             // (from FULLITEMKEYDECODER) when we have it on record, falling
             // back to our internal Code only if Oracle never had one.
             productCode: p.orderItemCode || p.code,
@@ -746,8 +749,14 @@ export default function Batches() {
     setError(""); setOk("");
     try {
       await API.patch(`/allocations/${row.allocationId}/decision`, { status: decision });
-      patchRowLocally(row.allocationId, { status: decision, decidedAt: new Date().toISOString() });
-      setOk(decision === "approved" ? "Row approved." : "Row rejected.");
+      if (decision === "rejected") {
+        // moved to the Reject page — take it off this screen
+        setRows((prev) => prev.filter((r) => r.allocationId !== row.allocationId));
+        setOk("Order moved to the Reject page.");
+      } else {
+        patchRowLocally(row.allocationId, { status: decision, decidedAt: new Date().toISOString() });
+        setOk("Row approved.");
+      }
       loadStockSummary();
     } catch (err) {
       setError(err.response?.data?.message || "Failed to save the decision.");
@@ -790,12 +799,18 @@ export default function Batches() {
     if (eligibleRows.length === 0) return;
     setError(""); setOk("");
     try {
-      await API.post("/allocations/bulk-decision", {
+      const res = await API.post("/allocations/bulk-decision", {
         ids: eligibleRows.map((r) => r.allocationId),
         status: decision,
       });
-      eligibleRows.forEach((r) => patchRowLocally(r.allocationId, { status: decision, decidedAt: new Date().toISOString() }));
-      setOk(`${eligibleRows.length} row(s) ${decision}.`);
+      if (decision === "rejected") {
+        const gone = new Set(res.data?.movedIds || []);
+        setRows((prev) => prev.filter((r) => !gone.has(r.allocationId)));
+        setOk(res.data?.message || "Orders moved to the Reject page.");
+      } else {
+        eligibleRows.forEach((r) => patchRowLocally(r.allocationId, { status: decision, decidedAt: new Date().toISOString() }));
+        setOk(`${eligibleRows.length} row(s) ${decision}.`);
+      }
       setSelectedRows(new Set());
       loadStockSummary();
     } catch (err) {
@@ -2396,7 +2411,7 @@ function AllocationRow({
               </button>
               <button
                 onClick={onReject}
-                data-confirm="Reject this order? It goes back to Checker."
+                data-confirm="Reject this order? It will move to the Reject page."
                 data-confirm-title="Reject Order"
                 disabled={!canDecide || busy}
                 title={canDecide ? "Reject" : "Only a Pending row can be actioned"}

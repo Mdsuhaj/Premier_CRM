@@ -279,7 +279,7 @@ export default function OrderView() {
           <h3 style={cardTitle}>{isGroup ? "Order Details (selected product)" : "Order Details"}</h3>
 
           <ReadRow label="Order Code" value={order.Code} />
-          <ReadRow label="Customer" value={order.customer ? `${order.customer.Name} (${order.customer.ErpCode || order.customer.Code})` : "—"} />
+          <ReadRow label="Customer" value={order.customer ? `${order.customer.Name} (${order.CustomerCodeShown || order.customer.ErpCode || order.customer.Code})` : "—"} />
           <ReadRow label="Product" value={order.product ? `${order.product.Name}` : "—"} />
           <ReadRow label="Category" value={order.Category === "cloth" ? "👘 Cloth" : "🧵 Yarn"} />
           <ReadRow label="Sub-type" value={order.SubType} />

@@ -251,7 +251,7 @@ class AllocationController extends Controller
             $rows[] = [
                 'orderId' => $order->Id,
                 'customerId' => $customer->Id,
-                'code' => $this->displayCustomerCode($customer),
+                'code' => $this->orderCustomerCode($order, $customer),
                 'name' => $customer->Name,
                 'district' => $customer->District,
                 'taluk' => $customer->Taluk,
@@ -476,6 +476,15 @@ class AllocationController extends Controller
     private function displayCustomerCode($customer): ?string
     {
         return \App\Services\CustomerCodeResolver::forCustomer($customer);
+    }
+
+    /** Code to SHOW for one order: the code the Maker picked on Product Selection
+     *  (the same one sent to the ERP), else the customer's main code. */
+    private function orderCustomerCode($order, $customer): ?string
+    {
+        $d = ($order && is_array($order->OrderDetails)) ? $order->OrderDetails : [];
+        $picked = trim((string) ($d['CustomerCode'] ?? ''));
+        return $picked !== '' ? $picked : $this->displayCustomerCode($customer);
     }
 
     public function board(Request $request)
@@ -719,7 +728,7 @@ class AllocationController extends Controller
                 $rows[] = [
                     'orderId' => $order->Id,
                     'customerId' => $customer->Id,
-                    'code' => $this->displayCustomerCode($customer),
+                    'code' => $this->orderCustomerCode($order, $customer),
                     'name' => $customer->Name,
                     'district' => $customer->District,
                     'taluk' => $customer->Taluk,
@@ -1815,7 +1824,7 @@ class AllocationController extends Controller
                     || str_contains(mb_strtolower($a->product->Code ?? ''), $q)
                     || str_contains(mb_strtolower($a->customer->Name ?? ''), $q)
                     || str_contains(mb_strtolower($a->customer->Code ?? ''), $q)
-                    || str_contains(mb_strtolower((string) $this->displayCustomerCode($a->customer)), $q);
+                    || str_contains(mb_strtolower((string) $this->orderCustomerCode($a->order, $a->customer)), $q);
             })->values();
         }
 
@@ -1841,10 +1850,12 @@ class AllocationController extends Controller
                 'productName' => $a->product->Name ?? null,
                 'uom' => ($a->order->OrderDetails['UOM'] ?? null) ?: ($a->product->UOM ?? null),
                 'customerId' => $a->CrmCustomerId,
-                'customerCode' => $this->displayCustomerCode($a->customer),
+                'customerCode' => $this->orderCustomerCode($a->order, $a->customer),
                 'customerName' => $a->customer->Name ?? null,
                 'orderId' => $a->CrmOrderId,
                 'orderNo' => $a->order->Code ?? null,
+                'groupRef' => $a->order->OrderDetails['GroupRef'] ?? ($a->order->OrderDetails['CartRef'] ?? null),
+                'shadeNo'  => ($a->order->OrderDetails['ShadeNo'] ?? null) ?: ($a->product->ShadeNo ?? null),
                 'inquiryDate' => ($a->order && $a->order->CreatedAt) ? substr((string) $a->order->CreatedAt, 0, 10) : null,
                 'requestedQty' => $a->order->Quantity ?? null,
                 'isSplit' => (($a->order->OrderDetails['Qty50'] ?? null) !== null) || (($a->order->OrderDetails['Qty100'] ?? null) !== null),
@@ -1917,6 +1928,15 @@ class AllocationController extends Controller
         if (!empty($validated['status'])) {
             if ($allocation->CrmAllocationStatus !== 'pending') {
                 return response()->json(['message' => 'Only a Pending row can be approved or rejected.'], 422);
+            }
+            // Reject = the order moves to the Reject page and leaves Marketing Review.
+            if ($validated['status'] === 'rejected') {
+                $err = $this->moveToRejected($allocation, $request->user(), $request->input('remarks') ?: $allocation->CrmRemarks);
+                if ($err) {
+                    return response()->json(['message' => $err], 422);
+                }
+                Cache::forget('available_stock_summary');
+                return response()->json(['message' => 'Order moved to Reject.', 'status' => 'rejected', 'moved' => true]);
             }
             $allocation->CrmAllocationStatus = $validated['status'];
             $allocation->CrmDecidedBy = $request->user()->id;
@@ -2026,6 +2046,23 @@ class AllocationController extends Controller
             'ids.*' => 'integer',
             'status' => 'required|in:approved,rejected',
         ]);
+
+        if ($validated['status'] === 'rejected') {
+            $movedIds = [];
+            $skipped = 0;
+            $lines = SaleOrderLine::whereIn('Id', $validated['ids'])
+                ->where('CrmAllocationStatus', 'pending')->get();
+            foreach ($lines as $l) {
+                $err = $this->moveToRejected($l, $request->user(), $l->CrmRemarks);
+                $err ? $skipped++ : $movedIds[] = (int) $l->Id;
+            }
+            Cache::forget('available_stock_summary');
+            return response()->json([
+                'message' => count($movedIds) . ' order(s) moved to Reject.' . ($skipped ? " {$skipped} skipped (already in ERP)." : ''),
+                'updated' => count($movedIds),
+                'movedIds' => $movedIds,
+            ]);
+        }
 
         // Snapshot which OrderIds are actually Pending and about to move,
         // BEFORE updating, so we know exactly which Orders to cascade onto
@@ -2414,6 +2451,44 @@ class AllocationController extends Controller
             'ReceivedAt' => $product->CreatedAt ?? now(),
             'Notes' => 'Opening stock (auto-created on first allocation, pre-dates batch tracking).',
         ]);
+    }
+
+    /** Moves one allocation line's order to the Reject page. Returns an error message, or null on success. */
+    private function moveToRejected(SaleOrderLine $line, $actor, ?string $reason = null): ?string
+    {
+        $order = $line->CrmOrderId ? Order::with('customer')->find($line->CrmOrderId) : null;
+        if (!$order) {
+            return 'This row has no order to move to Reject.';
+        }
+        if ($line->CrmErpStatus === 'erp_so_created' || (float) $line->CrmErpSentQty > 0) {
+            return 'This order is already (partly) transferred to the ERP, so it cannot be moved to Reject.';
+        }
+        $reason = trim((string) $reason) !== '' ? trim((string) $reason) : 'Rejected by Approver';
+        $reason = mb_substr($reason, 0, 255);
+
+        DB::transaction(function () use ($line, $order, $actor, $reason) {
+            // release the stock this line had reserved (FIFO)
+            foreach (AllocationBatchConsumption::where('SaleOrderLineId', $line->Id)->get() as $c) {
+                StockBatch::where('Id', $c->BatchId)->increment('RemainingQty', $c->ConsumedQty);
+            }
+            AllocationBatchConsumption::where('SaleOrderLineId', $line->Id)->delete();
+
+            $d = $order->OrderDetails ?? [];
+            $d['RejectReason'] = $reason;
+            $d['RejectedAt']   = now()->toIso8601String();
+            $d['RejectedBy']   = $actor->name;
+            $order->update([
+                'Status'          => 'rejected',
+                'OrderDetails'    => $d,
+                'RejectionReason' => $reason,
+            ]);
+
+            // remove the ERP staging line (and its header if it was the only line)
+            app(SaleOrderService::class)->removeForOrder((int) $order->Id);
+        });
+
+        app(AllocationNotifier::class)->decided($order, 'rejected', $actor);
+        return null;
     }
 
     /**

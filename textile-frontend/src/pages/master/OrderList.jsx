@@ -33,10 +33,10 @@
 // 3. "ERP Ref No" column (SALESORDERIBEAN.CODE) — shown only on the ERP Transfer
 //    filter, and never for the maker. Also searchable.
 import { useTheme } from "../../ThemeContext";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback, Fragment } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useLocation, useSearchParams } from "react-router-dom";
-import { Menu, Trash2, Eye, Pencil, ClipboardCheck, Package, Hourglass, PackageCheck, CheckCircle2 } from "lucide-react";
+import { Menu, Trash2, Eye, Pencil, ClipboardCheck, Package, Hourglass, PackageCheck, CheckCircle2, ChevronRight, ChevronDown } from "lucide-react";
 import Layout from "../../components/AppLayout";
 import { getG, statusColor } from "../../theme";
 import API from "../../services/api";
@@ -45,6 +45,7 @@ import CustomerOrderReview from "./CustomerOrderReview";
 import { SALE_LOSS_PATH, REJECT_PATH, isSaleLossStatus, isRejectedStatus } from "../../utils/orderStatus";
 
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+const enquiryNoOf = (code) => String(code ?? "").replace(/^([A-Za-z0-9]+-\d+)-\d+$/, "$1");
 
 // Route of Batches.jsx (Marketing Review). Change if your router uses a different path.
 const BATCHES_PATH = "/master/batches";
@@ -415,6 +416,22 @@ function OrderListTab({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [deletingId, setDeletingId] = useState(null);
+  const [expanded, setExpanded] = useState({});
+  // One dropdown open at a time: opening one closes the previous one,
+  // clicking the open one closes it.
+  const toggleExpand = (key) => setExpanded((p) => (p[key] ? {} : { [key]: true }));
+
+  // Height of the main table header, so the dropdown's own header sticks right below it.
+  const [headH, setHeadH] = useState(42);
+  const headRO = useRef(null);
+  const theadRef = useCallback((el) => {
+    if (headRO.current) { headRO.current.disconnect(); headRO.current = null; }
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => setHeadH(Math.round(el.getBoundingClientRect().height) || 42);
+    measure();
+    headRO.current = new ResizeObserver(measure);
+    headRO.current.observe(el);
+  }, []);
 
   // "ERP Ref No" column: only on the ERP Transfer filter, never for maker.
   const showErpRef = ERP_REF_ROLES.includes(role) && filterStatus === "erp_transfer";
@@ -479,6 +496,7 @@ function OrderListTab({
           dbId: o.Id,
           customerId: o.CustomerId,
           customer: custObj?.Name ?? "—",
+          customerCode: o.CustomerCodeShown || o.customer?.ErpCode || o.customer?.Code || null,
           customerDistrict: custObj?.District || null,
           customerState: custObj?.State || null,
           followPerson: followName,
@@ -488,6 +506,7 @@ function OrderListTab({
             : null,
           category: o.Category,
           subType: o.SubType || "—",
+          shadeNo: o.OrderDetails?.ShadeNo || o.product?.ShadeNo || "—",
           uom,
           productName,
           qty: o.Quantity,
@@ -539,31 +558,38 @@ function OrderListTab({
     ])
   ).sort();
 
+  const uniq = (arr) => [...new Set(arr.filter((v) => v && v !== "—"))];
+
   const groupOrders = (list) => {
     const groups = new Map();
-    const singles = [];
     list.forEach((o) => {
-      if (!o.groupRef) { singles.push(o); return; }
-      if (!groups.has(o.groupRef)) groups.set(o.groupRef, []);
-      groups.get(o.groupRef).push(o);
+      const key = o.groupRef ? `g:${o.groupRef}` : `s:${o.dbId}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(o);
     });
-    const singleRows = singles.map((o) => (stageMode ? { ...o, ...computeStage([o]) } : o));
-    const groupRows = [...groups.values()].map((members) => {
-      const first = members[0];
+
+    const rows = [...groups.values()].map((members) => {
+      const ordered = [...members].sort((a, b) => a.dbId - b.dbId); // entry order
+      const base = ordered[0];                                      // carries the cart's enquiry no
       return {
-        ...first,
-        isGroup: true,
-        memberIds: members.map((m) => m.dbId),
-        members,
+        ...base,
+        id: enquiryNoOf(base.id),
+        rowKey: base.dbId,
+        sortId: Math.max(...members.map((m) => m.dbId)),
+        isGroup: members.length > 1,
+        members: ordered,
+        memberIds: ordered.map((m) => m.dbId),
+        productCount: members.length,
+        subTypeList: uniq(ordered.map((m) => m.subType)),
+        uomList: uniq(ordered.map((m) => m.uom)),
         qty: members.reduce((s, m) => s + (parseFloat(m.qty) || 0), 0),
         qty50: members.reduce((s, m) => s + (m.qty50 || 0), 0),
         qty100: members.reduce((s, m) => s + (m.qty100 || 0), 0),
         isSplit: members.some((m) => m.isSplit),
-        orderedByName: first.orderedByName,
-        ...(stageMode ? computeStage(members) : {}),
+        ...(stageMode ? computeStage(ordered) : {}),
       };
     });
-    return [...singleRows, ...groupRows].sort((a, b) => b.dbId - a.dbId);
+    return rows.sort((a, b) => b.sortId - a.sortId);
   };
 
   // Sale Loss / Rejected lines live on their own pages. Drop them BEFORE
@@ -584,13 +610,15 @@ function OrderListTab({
     const matchStatus = stageMode
       ? (filterStatus === "All" || o.stage === filterStatus)
       : statusMatchesFilter(o.status, filterStatus);
-    const matchUom = uomFilter === "All" || o.uom === uomFilter;
-    const matchSubType = subTypeFilter === "All" || o.subType === subTypeFilter;
-    const matchSearch = o.id.toLowerCase().includes(search.toLowerCase())
-      || o.customer.toLowerCase().includes(search.toLowerCase())
-      || o.followPerson.toLowerCase().includes(search.toLowerCase())
-      || (o.productName || "").toLowerCase().includes(search.toLowerCase())
-      || (o.erpRefNo || "").toLowerCase().includes(search.toLowerCase());
+    const mem = o.members || [o];
+    const q = search.toLowerCase();
+    const matchUom = uomFilter === "All" || mem.some((m) => m.uom === uomFilter);
+    const matchSubType = subTypeFilter === "All" || mem.some((m) => m.subType === subTypeFilter);
+    const matchSearch =
+      mem.some((m) => [m.id, m.productName, m.shadeNo].some((v) => String(v || "").toLowerCase().includes(q)))
+      || o.customer.toLowerCase().includes(q)
+      || o.followPerson.toLowerCase().includes(q)
+      || (o.erpRefNo || "").toLowerCase().includes(q);
     const matchPlacement =
       placementFilter === "all" ? true :
         !placementFieldAvailable ? false :
@@ -669,7 +697,12 @@ function OrderListTab({
       placementFilter === "customer" ? "-customer" : "";
 
   const selectStyle = { padding: "8px 13px", borderRadius: 9, border: `1px solid ${themeG.border}`, fontSize: 12.5, fontFamily: FONT, background: themeG.card, color: themeG.textMain, outline: "none" };
-
+  const colCount = showErpRef ? 14 : 13;
+  const excelRows = filtered.flatMap((o) =>
+    (o.members || [o]).map((m) => ({ ...m, id: o.id, ...(stageMode ? computeStage([m]) : {}) }))
+  );
+  const subTh = { fontSize: 10.5, padding: "10px 8px", textTransform: "uppercase", letterSpacing: "0.07em", fontWeight: 700, color: "#FFFFFF", background: "#1F3A63", fontFamily: FONT, textAlign: "center", whiteSpace: "nowrap", borderBottom: "1px solid rgba(255,255,255,0.15)", position: "sticky", top: headH, zIndex: 1 };
+  const subTd = { fontSize: 12.5, padding: "10px 8px", fontFamily: FONT, textAlign: "center", verticalAlign: "middle", color: themeG.textMain };
   // Summary cards — icon + coloured top border, same look as the dashboard cards.
   // Admin (view-only) gets stage-based counts instead of Delivered.
   const adminCards = [
@@ -742,7 +775,7 @@ function OrderListTab({
         <div style={{ marginLeft: "auto", display: "flex", gap: 10, alignItems: "flex-start" }}>
           <ExcelToolbar
             themeG={themeG}
-            rows={filtered}
+            rows={excelRows}
             columns={stageMode ? ORDER_EXCEL_COLUMNS_ADMIN : ORDER_EXCEL_COLUMNS}
             filename={`orders-${tab}${excelFilenameSuffix}`}
             onImportRows={handleImportRows}
@@ -768,8 +801,8 @@ function OrderListTab({
         {/* Inline scroll — caps the body at roughly 10 rows before it
             scrolls internally, header stays pinned via position: sticky. */}
         <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: 520 }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: showErpRef ? 1300 : 1180 }}>
-            <thead>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: showErpRef ? 1340 : 1220 }}>
+            <thead ref={theadRef}>
               <tr style={{ borderBottom: `1px solid ${themeG.border}` }}>
                 {["S.No", "Enquiry No", "Date", "Customer Name", "Sub Type", "UOM", "Qty", "Allocated Qty", "Allocated Mtr", "Following Person", "Delivery Date", ...(showErpRef ? ["ERP Ref No"] : []), "Status", "Actions"].map((h) => (
                   <th key={h} style={{ textAlign: "center", fontSize: 11, padding: "10px 13px", textTransform: "uppercase", letterSpacing: "0.07em", fontWeight: 600, color: "#FFFFFF", background: "#1F3A63", fontFamily: FONT, whiteSpace: "nowrap", position: "sticky", top: 0, zIndex: 1 }}>
@@ -781,7 +814,7 @@ function OrderListTab({
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={showErpRef ? 14 : 13} style={{ textAlign: "center", padding: 40, color: themeG.textSub, fontSize: 14, fontFamily: FONT }}>
+                  <td colSpan={colCount} style={{ textAlign: "center", padding: 40, color: themeG.textSub, fontSize: 14, fontFamily: FONT }}>
                     {placementFilter === "customer"
                       ? "No customer-placed enquiries yet. Orders you submit for a customer appear under My Orders."
                       : placementFilter === "mine"
@@ -792,89 +825,174 @@ function OrderListTab({
               ) : filtered.map((o, idx) => {
                 const cc = categoryColors[o.category] || categoryColors.cloth;
                 const statusLabel = displayStatus(o.status, preferRejectedLabel);
+                const isOpen = !!expanded[o.rowKey];
 
                 const menuItems = [
                   { key: "view", label: "View", icon: Eye, onClick: () => navigate(`/master/orders/add?editId=${o.dbId}&mode=view`) },
                   { key: "edit", label: "Edit", icon: Pencil, onClick: () => navigate(`/master/orders/add?editId=${o.dbId}`) },
-                  // ADMIN only, and only on PARTIAL allocation orders — jumps to the balance line.
                   ...(canAllocate && o.stage === "partial_allocation"
-                    ? [{
-                      key: "alloc", label: "Edit Allocation", icon: ClipboardCheck, color: "#C2571A",
-                      hint: `Balance: ${o.balance}`,
-                      onClick: () => goAllocate(o),
-                    }]
+                    ? [{ key: "alloc", label: "Edit Allocation", icon: ClipboardCheck, color: "#C2571A", hint: `Balance: ${o.balance}`, onClick: () => goAllocate(o) }]
                     : []),
                 ];
+                const td = { padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" };
 
                 return (
-                  <tr key={o.id} style={{ borderBottom: "1px solid rgba(46,122,114,0.06)", background: "#FFFFFF" }}>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textSub, fontFamily: FONT, borderLeft: `3px solid ${cc.dot}`, textAlign: "center" }}>{idx + 1}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.accent, fontWeight: 700, fontFamily: FONT, whiteSpace: "nowrap", textAlign: "center" }}>
-                      {o.id}
-                      {o.isGroup && (
-                        <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 700, color: cc.dot, background: cc.border, border: `1px solid ${cc.border}`, padding: "1px 8px", borderRadius: 20 }}>
-                          {o.memberIds.length} products
-                        </span>
-                      )}
-                    </td>
-                    <td style={{ padding: "12px 13px", fontSize: 12, color: themeG.textSub, fontFamily: FONT, whiteSpace: "nowrap", textAlign: "center" }}>{o.date}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 14, color: themeG.textMain, fontWeight: 500, fontFamily: FONT, textAlign: "center" }}>{o.customer}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>{o.subType}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>{uomLabel(o.uom)}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}><SplitQty total={o.qty} a50={o.qty50} a100={o.qty100} split={o.isSplit} /></td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>
-                      {o.hasAllocation
-                        ? <SplitQty total={o.allocatedQtyTotal} a50={o.allocated50} a100={o.allocated100} split={o.isSplit} />
-                        : "—"}
-                    </td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textMain, fontFamily: FONT, textAlign: "center" }}>
-                      {o.hasAllocation && o.allocatedMtrText ? o.allocatedMtrText : "—"}
-                    </td>
-                    <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.textSub, fontFamily: FONT, textAlign: "center" }}>{o.orderedByName || o.followPerson}</td>
-                    <td style={{ padding: "12px 13px", fontSize: 12, fontFamily: FONT, whiteSpace: "nowrap", textAlign: "center" }}>
-                      {o.deliveryDate || "—"}
-                    </td>
-                    {showErpRef && (
-                      <td style={{ padding: "12px 13px", fontSize: 13, color: themeG.accent, fontWeight: 700, fontFamily: FONT, whiteSpace: "nowrap", textAlign: "center" }}>
-                        {o.erpRefNo || "—"}
+                  <Fragment key={o.rowKey}>
+                    <tr style={{ borderBottom: "1px solid rgba(46,122,114,0.06)", background: "#FFFFFF" }}>
+                      <td style={{ ...td, color: themeG.textSub, borderLeft: `3px solid ${cc.dot}`, whiteSpace: "nowrap" }}>
+                        <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "flex-start", gap: 6, minWidth: 56 }}>
+                          <span style={{ minWidth: 22, textAlign: "right" }}>{idx + 1}</span>
+                          {o.isGroup && (
+                            <span title={`${o.productCount} products`}
+                              style={{ minWidth: 20, height: 20, padding: "0 6px", borderRadius: 10, background: cc.dot, color: "#fff", fontSize: 11, fontWeight: 700, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+                              {o.productCount}
+                            </span>
+                          )}
+                        </div>
                       </td>
-                    )}
-                    <td style={{ padding: "12px 13px", textAlign: "center" }}>
-                      {stageMode ? <StageBadge stage={o.stage} /> : <Badge text={statusLabel} colorFn={statusColor} />}
-                    </td>
-                    <td style={{ padding: "12px 13px", whiteSpace: "nowrap", textAlign: "center" }}>
-                      {readOnly ? (
-                        <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
-                          <button type="button" aria-label="View order" title="View" style={iconBtnStyle(themeG.accent)}
-                            onClick={() => navigate(`/master/orders/add?editId=${o.dbId}&mode=view`)}>
-                            <Eye size={15} />
-                          </button>
+
+                      {/* Enquiry No — arrow only when the cart has more than one product */}
+                      <td style={{ ...td, color: themeG.accent, fontWeight: 700, whiteSpace: "nowrap" }}>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          {o.isGroup ? (
+                            <button type="button" aria-label={isOpen ? "Hide products" : "Show products"} aria-expanded={isOpen}
+                              onClick={() => toggleExpand(o.rowKey)}
+                              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 22, height: 22, padding: 0, borderRadius: 6, border: `1px solid ${cc.border}`, background: cc.bg, color: cc.dot, cursor: "pointer" }}>
+                              {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                            </button>
+                          ) : <span style={{ width: 22 }} />}
+                          <span>{o.id}</span>
                         </div>
-                      ) : adminMode ? (
-                        <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
-                          <ActionMenu themeG={themeG} title={o.id} items={menuItems} />
-                          <button type="button" aria-label="Delete order" style={iconBtnStyle("#B23A3A")} disabled={deletingId === o.dbId} onClick={() => handleDelete(o)}>
-                            {deletingId === o.dbId ? "…" : <Trash2 size={15} />}
-                          </button>
-                        </div>
-                      ) : (
-                        <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
-                          <button style={btnStyle("#5B9BD9")} onClick={() => navigate(`/master/orders/add?editId=${o.dbId}&mode=view`)}>👁️</button>
-                          <button style={btnStyle(themeG.accent)} onClick={() => navigate(`/master/orders/add?editId=${o.dbId}`)}>✏️</button>
-                          <button style={btnStyle("#B23A3A")} disabled={deletingId === o.dbId} onClick={() => handleDelete(o)}>
-                            {deletingId === o.dbId ? "…" : "🗑️"}
-                          </button>
-                        </div>
+                      </td>
+
+                      <td style={{ ...td, fontSize: 12, color: themeG.textSub, whiteSpace: "nowrap" }}>{o.date}</td>
+                      <td style={{ ...td, fontSize: 14, fontWeight: 500 }}>
+                        {o.customer}
+                        {o.customerCode && <div style={{ fontSize: 11.5, fontWeight: 700, color: themeG.textSub }}>{o.customerCode}</div>}
+                      </td>
+                      <td style={td}>{o.subTypeList.length ? o.subTypeList.join(", ") : "—"}</td>
+                      <td style={td}>{o.uomList.length ? o.uomList.map(uomLabel).join(", ") : "—"}</td>
+                      <td style={td}><SplitQty total={o.qty} a50={o.qty50} a100={o.qty100} split={o.isSplit} /></td>
+                      <td style={td}>
+                        {o.hasAllocation
+                          ? <SplitQty total={o.allocatedQtyTotal} a50={o.allocated50} a100={o.allocated100} split={o.isSplit} />
+                          : "—"}
+                      </td>
+                      <td style={td}>{o.hasAllocation && o.allocatedMtrText ? o.allocatedMtrText : "—"}</td>
+                      <td style={{ ...td, color: themeG.textSub }}>{o.orderedByName || o.followPerson}</td>
+                      <td style={{ ...td, fontSize: 12, whiteSpace: "nowrap" }}>{o.deliveryDate || "—"}</td>
+                      {showErpRef && (
+                        <td style={{ ...td, color: themeG.accent, fontWeight: 700, whiteSpace: "nowrap" }}>{o.erpRefNo || "—"}</td>
                       )}
-                    </td>
-                  </tr>
+                      <td style={{ padding: "12px 13px", textAlign: "center" }}>
+                        {stageMode ? <StageBadge stage={o.stage} /> : <Badge text={statusLabel} colorFn={statusColor} />}
+                      </td>
+                      <td style={{ padding: "12px 13px", whiteSpace: "nowrap", textAlign: "center" }}>
+                        {readOnly ? (
+                          <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
+                            <button type="button" aria-label="View order" title="View" style={iconBtnStyle(themeG.accent)}
+                              onClick={() => navigate(`/master/orders/add?editId=${o.dbId}&mode=view`)}>
+                              <Eye size={15} />
+                            </button>
+                          </div>
+                        ) : adminMode ? (
+                          <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
+                            <ActionMenu themeG={themeG} title={o.id} items={menuItems} />
+                            <button type="button" aria-label="Delete order" style={iconBtnStyle("#B23A3A")} disabled={deletingId === o.dbId} onClick={() => handleDelete(o)}>
+                              {deletingId === o.dbId ? "…" : <Trash2 size={15} />}
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", gap: 7, justifyContent: "center" }}>
+                            <button style={btnStyle("#5B9BD9")} onClick={() => navigate(`/master/orders/add?editId=${o.dbId}&mode=view`)}>👁️</button>
+                            <button style={btnStyle(themeG.accent)} onClick={() => navigate(`/master/orders/add?editId=${o.dbId}`)}>✏️</button>
+                            <button style={btnStyle("#B23A3A")} disabled={deletingId === o.dbId} onClick={() => handleDelete(o)}>
+                              {deletingId === o.dbId ? "…" : "🗑️"}
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+
+                    {/* Dropdown: every product of this enquiry. Shade No comes BEFORE Sub Type; no ERP Ref here. */}
+                    {o.isGroup && isOpen && (
+                      <tr style={{ background: "#F4F8FC" }}>
+                        <td colSpan={colCount} style={{ padding: "10px 14px 14px", borderBottom: "1px solid rgba(46,122,114,0.10)" }}>
+                          <div style={{ border: "1px solid rgba(31,58,99,0.30)", borderRadius: 12, overflow: "clip", background: "#FFFFFF", boxShadow: "0 2px 10px rgba(31,58,99,0.08)" }}>                            <table style={{ width: "100%", minWidth: 900, borderCollapse: "collapse", tableLayout: "fixed" }}>
+                            <colgroup>
+                              <col style={{ width: "4%" }} />
+                              <col style={{ width: "12%" }} />
+                              <col style={{ width: "10%" }} />
+                              <col style={{ width: "23%" }} />
+                              <col style={{ width: "8%" }} />
+                              <col style={{ width: "8%" }} />
+                              <col style={{ width: "9%" }} />
+                              <col style={{ width: "8%" }} />
+                              <col style={{ width: "10%" }} />
+                              <col style={{ width: "8%" }} />
+                            </colgroup>
+                            <thead>
+                              <tr>
+                                {["#", "Shade No", "Sub Type", "Product", "UOM", "Qty", "Allocated Qty", "Allocated Mtr", "Status", "Actions"].map((h) => (
+                                  <th key={h} style={subTh}>{h}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {o.members.map((m, i) => {
+                                const ms = stageMode ? computeStage([m]) : null;
+                                return (
+                                  <tr key={m.dbId} style={{ background: i % 2 ? "#F8FBFE" : "#FFFFFF", borderTop: "1px solid rgba(46,122,114,0.08)" }}>
+                                    <td style={{ ...subTd, color: themeG.textSub }}>{i + 1}</td>
+                                    <td style={subTd}>
+                                      <span style={{ display: "inline-block", padding: "3px 11px", borderRadius: 20, background: "#EEF4FB", border: "1px solid rgba(31,58,99,0.18)", color: "#1F3A63", fontWeight: 700, fontSize: 12, letterSpacing: "0.02em" }}>
+                                        {m.shadeNo}
+                                      </span>
+                                    </td>
+                                    <td style={subTd}>{m.subType}</td>
+                                    <td style={{ ...subTd, lineHeight: 1.35, wordBreak: "break-word" }}>{m.productName}</td>
+                                    <td style={subTd}>{uomLabel(m.uom)}</td>
+                                    <td style={subTd}><SplitQty total={m.qty} a50={m.qty50} a100={m.qty100} split={m.isSplit} /></td>
+                                    <td style={subTd}>
+                                      {ms?.hasAllocation
+                                        ? <SplitQty total={ms.allocatedQtyTotal} a50={ms.allocated50} a100={ms.allocated100} split={m.isSplit} />
+                                        : "—"}
+                                    </td>
+                                    <td style={subTd}>{ms?.hasAllocation && ms.allocatedMtrText ? ms.allocatedMtrText : "—"}</td>
+                                    <td style={subTd}>
+                                      {stageMode ? <StageBadge stage={ms.stage} /> : <Badge text={displayStatus(m.status, preferRejectedLabel)} colorFn={statusColor} />}
+                                    </td>
+                                    <td style={subTd}>
+                                      <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+                                        <button type="button" title="View" style={iconBtnStyle(themeG.accent)}
+                                          onClick={() => navigate(`/master/orders/add?editId=${m.dbId}&mode=view`)}>
+                                          <Eye size={14} />
+                                        </button>
+                                        {!readOnly && (
+                                          <button type="button" title="Edit" style={iconBtnStyle(themeG.accent)}
+                                            onClick={() => navigate(`/master/orders/add?editId=${m.dbId}`)}>
+                                            <Pencil size={14} />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
             </tbody>
           </table>
         </div>
         <div style={{ padding: "10px 13px", borderTop: `1px solid ${themeG.border}`, fontSize: 12, color: themeG.textSub, fontFamily: FONT }}>
-          Showing {filtered.length} of {orders.filter((o) => o.category === tab).length} {tab} orders
+          Showing {filtered.length} of {displayOrders.filter((o) => o.category === tab).length} {tab} enquiries
         </div>
       </div>
     </>

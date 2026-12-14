@@ -358,8 +358,8 @@ export default function AddOrder() {
             const first = groupRows[0];
             setOrderCustomer(
               first.customer
-                ? { Name: first.customer.Name, Code: first.customer.ErpCode || first.customer.Code }
-                : (first.OrderDetails?.CustomerName ? { Name: first.OrderDetails.CustomerName, Code: "" } : null)
+                ? { Name: first.customer.Name, Code: first.customer.ErpCode || first.customer.Code, PickedCode: first.CustomerCodeShown || null }
+                : (first.OrderDetails?.CustomerName ? { Name: first.OrderDetails.CustomerName, Code: "", PickedCode: null } : null)
             );
             localStorage.setItem("premier_category", first.Category);
             setTab(first.Category);
@@ -819,7 +819,8 @@ export default function AddOrder() {
             {(viewOnly || editId) ? (
               <ReadField label="Customer" value={(() => {
                 const c = customers.find(x => String(x.Id) === String(form.customerId)) || orderCustomer;
-                return c ? `${c.Name}${(c.ErpCode || c.Code) ? ` (${c.ErpCode || c.Code})` : ""}` : "—";
+                const code = orderCustomer?.PickedCode || c?.ErpCode || c?.Code;
+                return c ? `${c.Name}${code ? ` (${code})` : ""}` : "—";
               })()} />) : (
               <Field label="Customer" required>
                 <Select value={form.customerId} onChange={e => set("customerId", e.target.value)}>
