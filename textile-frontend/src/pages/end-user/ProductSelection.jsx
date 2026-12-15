@@ -703,8 +703,15 @@ export default function ProductSelection({ customerMode = false }) {
   // the quantity actually added.
   const getRowQty = (id) => (rowQty[id] !== undefined ? rowQty[id] : inCartQty(id));
   const setRowQtyFor = (product, qty) => {
-    const cap = product.Quantity ?? qty;
-    setRowQty((prev) => ({ ...prev, [product.RowKey]: Math.max(0, Math.min(qty, cap || qty)) }));
+    const max = blouseMaxQty(product);                 // stock limit (Infinity when unknown)
+    const n = Math.max(0, qty);
+    if (n > max) {
+      const avail = availMtr[product.RowKey];
+      setNotice(max <= 0
+        ? "No stock available for this shade."
+        : `Only ${avail} Mtr available — maximum ${max} pcs at ${Number(getRowMtr(product.RowKey)) || 0} Mtr per Qty.`);
+    }
+    setRowQty((prev) => ({ ...prev, [product.RowKey]: Math.min(n, max) }));
   };
 
   const getRowRemarks = (id) => rowRemarks[id] ?? "";
@@ -718,8 +725,36 @@ export default function ProductSelection({ customerMode = false }) {
   const setRowMtrFor = (id, val) => setRowMtr((prev) => ({ ...prev, [id]: val }));
   const getQty50 = (id) => (rowQty50[id] !== undefined ? rowQty50[id] : (cartLine(id)?.qty50 || 0));
   const getQty100 = (id) => (rowQty100[id] !== undefined ? rowQty100[id] : (cartLine(id)?.qty100 || 0));
-  const setQty50For = (id, v) => setRowQty50((prev) => ({ ...prev, [id]: Math.max(0, parseInt(v, 10) || 0) }));
-  const setQty100For = (id, v) => setRowQty100((prev) => ({ ...prev, [id]: Math.max(0, parseInt(v, 10) || 0) }));
+  // ── Stock limits (staff screens only — customers can't see stock) ──
+  const isNum = (v) => typeof v === "number" && !isNaN(v);
+  // Blouse: most pieces that fit in the available metres at this row's Mtr per Qty.
+  const blouseMaxQty = (product) => {
+    const avail = availMtr[product.RowKey];
+    if (customerMode || !isNum(avail)) return Infinity;      // stock unknown → can't limit
+    if (avail <= 0) return 0;
+    const mtrPer = Number(getRowMtr(product.RowKey)) || 0;
+    if (mtrPer <= 0) return Infinity;                        // Mtr per Qty not typed yet
+    return Math.floor(avail / mtrPer);
+  };
+  // Dhoti: available cases per pack size (50 / 100 pcs).
+  const caseMax = (id, size) => {
+    if (customerMode) return Infinity;
+    const v = packing[id]?.[size === 50 ? "avail50" : "avail100"];
+    return isNum(v) ? Math.max(0, v) : Infinity;
+  };
+
+  const setQty50For = (id, v) => {
+    const max = caseMax(id, 50);
+    const n = Math.max(0, parseInt(v, 10) || 0);
+    if (n > max) setNotice(max <= 0 ? "No stock available in 50 Pcs cases." : `Only ${max} case(s) of 50 Pcs available.`);
+    setRowQty50((prev) => ({ ...prev, [id]: Math.min(n, max) }));
+  };
+  const setQty100For = (id, v) => {
+    const max = caseMax(id, 100);
+    const n = Math.max(0, parseInt(v, 10) || 0);
+    if (n > max) setNotice(max <= 0 ? "No stock available in 100 Pcs cases." : `Only ${max} case(s) of 100 Pcs available.`);
+    setRowQty100((prev) => ({ ...prev, [id]: Math.min(n, max) }));
+  };
 
   // Metres + available cases per 50-pcs / 100-pcs case from Oracle PACKINGSLIP, for the rows on screen.
   useEffect(() => {
@@ -776,12 +811,26 @@ export default function ProductSelection({ customerMode = false }) {
       if (qty <= 0) { window.alert("Please select at least one product quantity."); return; }
       const mtrPer = Number(getRowMtr(product.RowKey)) || 0;
       if (mtrPer <= 0) { window.alert("Please enter the Mtr per Qty."); return; }
+      const avail = availMtr[product.RowKey];
+      if (!customerMode && isNum(avail)) {
+        if (avail <= 0) { window.alert("No stock available for this shade."); return; }
+        if (qty * mtrPer > avail) {
+          window.alert(`Only ${avail} Mtr available.\nYou asked for ${qty} × ${mtrPer} = ${qty * mtrPer} Mtr.\nMaximum is ${Math.floor(avail / mtrPer)} pcs.`);
+          return;
+        }
+      }
       extra = { mtrPerQty: mtrPer };   // total = qty × Mtr per Qty (e.g. 2 × 14 = 28 Mtr)
     } else {
       const q50 = getQty50(product.RowKey);
       const q100 = getQty100(product.RowKey);
       qty = q50 + q100;
       if (qty <= 0) { window.alert("Please enter a quantity in 50 Pcs and/or 100 Pcs."); return; }
+      if (!customerMode) {
+        const a50 = caseMax(product.RowKey, 50);
+        const a100 = caseMax(product.RowKey, 100);
+        if (q50 > a50) { window.alert(a50 <= 0 ? "No stock available in 50 Pcs cases." : `Only ${a50} case(s) of 50 Pcs available.`); return; }
+        if (q100 > a100) { window.alert(a100 <= 0 ? "No stock available in 100 Pcs cases." : `Only ${a100} case(s) of 100 Pcs available.`); return; }
+      }
       const pk = packing[product.RowKey] || {};
       if (!(pk.mtr50 > 0) && !(pk.mtr100 > 0)) {
         if (!window.confirm("No case meters were found for this product, so Total Mtr will be 0. Add anyway?")) return;
@@ -1042,6 +1091,7 @@ export default function ProductSelection({ customerMode = false }) {
             {rows.map(({ p, i }) => {
               const qty = getRowQty(p.RowKey);
               const already = inCartQty(p.RowKey);
+              const outOfStock = !customerMode && isNum(availMtr[p.RowKey]) && availMtr[p.RowKey] <= 0;
               return (
                 <tr key={p.RowKey}>
                   <td style={S.tdShade}>{i + 1}</td>
@@ -1096,8 +1146,11 @@ export default function ProductSelection({ customerMode = false }) {
                     />
                   </td>
                   <td style={S.tdShade}>
-                    <button style={justAddedId === p.RowKey ? S.addedBtnShade : S.addBtnShade} onClick={() => addRowToCart(p)}>
-                      {justAddedId === p.RowKey ? "✓ Added" : "+ Add"}
+                    <button
+                      disabled={outOfStock}
+                      style={{ ...(justAddedId === p.RowKey ? S.addedBtnShade : S.addBtnShade), ...(outOfStock ? { opacity: 0.45, cursor: "not-allowed" } : {}) }}
+                      onClick={() => addRowToCart(p)}>
+                      {outOfStock ? "No stock" : justAddedId === p.RowKey ? "✓ Added" : "+ Add"}
                     </button>
                     {already > 0 && <p style={S.inCartNote}>In cart: {already}</p>}
                   </td>
@@ -1141,6 +1194,7 @@ export default function ProductSelection({ customerMode = false }) {
             {rows.map((p, i) => {
               const qty = getRowQty(p.RowKey);
               const already = inCartQty(p.RowKey);
+              const outOfStock = !customerMode && caseMax(p.RowKey, 50) === 0 && caseMax(p.RowKey, 100) === 0;
               return (
                 <tr key={p.RowKey}>
                   <td style={S.td}>{pageOffset + i + 1}</td>
@@ -1202,8 +1256,11 @@ export default function ProductSelection({ customerMode = false }) {
                     />
                   </td>
                   <td style={S.td}>
-                    <button style={justAddedId === p.RowKey ? S.addedBtn : S.addBtn} onClick={() => addRowToCart(p)}>
-                      {justAddedId === p.RowKey ? "✓ Added" : "+ Add"}
+                    <button
+                      disabled={outOfStock}
+                      style={{ ...(justAddedId === p.RowKey ? S.addedBtn : S.addBtn), ...(outOfStock ? { opacity: 0.45, cursor: "not-allowed" } : {}) }}
+                      onClick={() => addRowToCart(p)}>
+                      {outOfStock ? "No stock" : justAddedId === p.RowKey ? "✓ Added" : "+ Add"}
                     </button>
                     {already > 0 && <p style={S.inCartNote}>Already in cart: {already}</p>}
                   </td>

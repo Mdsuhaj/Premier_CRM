@@ -587,6 +587,7 @@ function OrderListTab({
         qty100: members.reduce((s, m) => s + (m.qty100 || 0), 0),
         isSplit: members.some((m) => m.isSplit),
         ...(stageMode ? computeStage(ordered) : {}),
+        erpLineCount: stageMode ? ordered.filter((m) => computeStage([m]).stage === "erp_transfer").length : 0,
       };
     });
     return rows.sort((a, b) => b.sortId - a.sortId);
@@ -608,7 +609,7 @@ function OrderListTab({
     // the admin / approver Order List.
     const matchOpen = !stageMode || !(isSaleLossStatus(o.status) || isRejectedStatus(o.status));
     const matchStatus = stageMode
-      ? (filterStatus === "All" || o.stage === filterStatus)
+      ? (filterStatus === "All" || o.stage === filterStatus || (filterStatus === "erp_transfer" && o.erpLineCount > 0))
       : statusMatchesFilter(o.status, filterStatus);
     const mem = o.members || [o];
     const q = search.toLowerCase();
@@ -885,7 +886,16 @@ function OrderListTab({
                         <td style={{ ...td, color: themeG.accent, fontWeight: 700, whiteSpace: "nowrap" }}>{o.erpRefNo || "—"}</td>
                       )}
                       <td style={{ padding: "12px 13px", textAlign: "center" }}>
-                        {stageMode ? <StageBadge stage={o.stage} /> : <Badge text={statusLabel} colorFn={statusColor} />}
+                        {stageMode ? (
+                          <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+                            <StageBadge stage={o.stage} />
+                            {o.isGroup && o.erpLineCount > 0 && o.erpLineCount < o.productCount && (
+                              <span style={{ fontSize: 11, fontWeight: 700, color: STAGE_META.erp_transfer.color, whiteSpace: "nowrap" }}>
+                                {o.erpLineCount}/{o.productCount} transferred
+                              </span>
+                            )}
+                          </div>
+                        ) : <Badge text={statusLabel} colorFn={statusColor} />}
                       </td>
                       <td style={{ padding: "12px 13px", whiteSpace: "nowrap", textAlign: "center" }}>
                         {readOnly ? (
@@ -920,21 +930,13 @@ function OrderListTab({
                         <td colSpan={colCount} style={{ padding: "10px 14px 14px", borderBottom: "1px solid rgba(46,122,114,0.10)" }}>
                           <div style={{ border: "1px solid rgba(31,58,99,0.30)", borderRadius: 12, overflow: "clip", background: "#FFFFFF", boxShadow: "0 2px 10px rgba(31,58,99,0.08)" }}>                            <table style={{ width: "100%", minWidth: 900, borderCollapse: "collapse", tableLayout: "fixed" }}>
                             <colgroup>
-                              <col style={{ width: "4%" }} />
-                              <col style={{ width: "12%" }} />
-                              <col style={{ width: "10%" }} />
-                              <col style={{ width: "23%" }} />
-                              <col style={{ width: "8%" }} />
-                              <col style={{ width: "8%" }} />
-                              <col style={{ width: "9%" }} />
-                              <col style={{ width: "8%" }} />
-                              <col style={{ width: "10%" }} />
-                              <col style={{ width: "8%" }} />
+                              {(showErpRef ? [4, 11, 9, 19, 7, 7, 8, 8, 10, 10, 7] : [4, 12, 10, 23, 8, 8, 9, 8, 10, 8]).map((w, k) => (
+                                <col key={k} style={{ width: `${w}%` }} />
+                              ))}
                             </colgroup>
                             <thead>
                               <tr>
-                                {["#", "Shade No", "Sub Type", "Product", "UOM", "Qty", "Allocated Qty", "Allocated Mtr", "Status", "Actions"].map((h) => (
-                                  <th key={h} style={subTh}>{h}</th>
+                                {["#", "Shade No", "Sub Type", "Product", "UOM", "Qty", "Allocated Qty", "Allocated Mtr", ...(showErpRef ? ["ERP Ref No"] : []), "Status", "Actions"].map((h) => (<th key={h} style={subTh}>{h}</th>
                                 ))}
                               </tr>
                             </thead>
@@ -959,6 +961,11 @@ function OrderListTab({
                                         : "—"}
                                     </td>
                                     <td style={subTd}>{ms?.hasAllocation && ms.allocatedMtrText ? ms.allocatedMtrText : "—"}</td>
+                                    {showErpRef && (
+                                      <td style={{ ...subTd, fontWeight: 700, color: themeG.accent, whiteSpace: "nowrap" }}>
+                                        {ms?.erpRefNo || "—"}
+                                      </td>
+                                    )}
                                     <td style={subTd}>
                                       {stageMode ? <StageBadge stage={ms.stage} /> : <Badge text={displayStatus(m.status, preferRejectedLabel)} colorFn={statusColor} />}
                                     </td>

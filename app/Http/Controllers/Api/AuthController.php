@@ -13,24 +13,32 @@ class AuthController extends Controller
     {
         $request->validate([
             'identifier' => 'required|string',
-            'password'   => 'required|string',
+            'password' => 'required|string',
         ]);
 
-        $identifier = $request->identifier;
-        $password   = $request->password;
+        $identifier = trim((string) $request->identifier);
+        $password = $request->password;
+
+        // The database compares text case-INsensitively, so a lookup can return
+        // "MeenaM" for "meenam". Keep only a user whose value matches EXACTLY.
+        $exact = function ($users, string $column) use ($identifier) {
+            return $users->first(
+                fn($u) => trim((string) $u->getAttribute($column)) === $identifier
+            );
+        };
 
         // Try email first
-        $user = User::where('email', $identifier)->first();
+        $user = $exact(User::where('email', $identifier)->get(), 'email');
 
         // If not found by email, try phone (admin / maker / approver login)
         if (!$user && Schema::hasColumn('users', 'phone')) {
-            $user = User::where('phone', $identifier)->first();
+            $user = $exact(User::where('phone', $identifier)->get(), 'phone');
         }
 
         // Customer self-service login: username = Shop Name. Scoped strictly
         // to role='customer' so it can never collide with a staff account.
         if (!$user) {
-            $user = User::where('role', 'customer')->where('name', $identifier)->first();
+            $user = $exact(User::where('role', 'customer')->where('name', $identifier)->get(), 'name');
         }
 
         if (!$user) {
@@ -60,11 +68,11 @@ class AuthController extends Controller
         $token = $user->createToken('auth_token')->plainTextToken;
 
         return response()->json([
-            'token'        => $token,
-            'role'         => $user->role,
-            'designation'  => $user->Designation  ?? null,
-            'assignedArea' => $user->AssignedArea  ?? null,
-            'user'         => $user,
+            'token' => $token,
+            'role' => $user->role,
+            'designation' => $user->Designation ?? null,
+            'assignedArea' => $user->AssignedArea ?? null,
+            'user' => $user,
         ]);
     }
 
