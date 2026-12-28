@@ -547,6 +547,9 @@ class SaleOrderService
         if ($area !== '' && $area !== 'NA') {
             $cols['AREACODE'] = $area;
         }
+        if (!empty($d['AgentCode'])) {
+            $cols['AGENT1CODE'] = (string) $d['AgentCode'];
+        }
         return $cols;
     }
 

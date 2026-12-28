@@ -561,9 +561,12 @@ class OrderController extends Controller
                 $qty = (float) $item['qty'];
                 $pricePerUnit = (float) ($product->Price ?? 0);
 
-                $details = $this->endUserOptionDetails(array_merge($item, ['deliveryPoint' => $v['deliveryPoint'] ?? null]));
+                $details = $this->endUserOptionDetails(array_merge($item, [
+                    'deliveryPoint' => $v['deliveryPoint'] ?? null,
+                    'agentCode' => $v['agentCode'] ?? null,
+                ]));
                 $details['GroupRef'] = $cartRef;
-                $details['CartRef']  = $cartRef;
+                $details['CartRef'] = $cartRef;
                 if (!empty($item['piecesOfLength'])) {
                     $details['PiecesOfLength'] = $item['piecesOfLength'];
                 }
@@ -1935,6 +1938,7 @@ class OrderController extends Controller
             'cdFlag' => $req . '|boolean',
             'priceListCode' => $req . '|string|max:50',
             'deliveryPoint' => 'nullable|string|max:500',
+            'agentCode' => 'nullable|string|max:50|starts_with:D',
         ];
     }
 
@@ -1949,6 +1953,7 @@ class OrderController extends Controller
             'items.*.cdFlag' => $req . '|boolean',
             'items.*.priceListCode' => $req . '|string|max:50',
             'deliveryPoint' => 'nullable|string|max:500',
+            'agentCode' => 'nullable|string|max:50|starts_with:D',
         ];
     }
 
@@ -1971,6 +1976,9 @@ class OrderController extends Controller
         if (isset($v['deliveryPoint']) && trim((string) $v['deliveryPoint']) !== '') {
             $d['DeliveryPoint'] = trim((string) $v['deliveryPoint']);
         }
+        if (!empty($v['agentCode'])) {
+            $d['AgentCode'] = trim((string) $v['agentCode']);
+        }
         return $d;
     }
 
@@ -1989,6 +1997,7 @@ class OrderController extends Controller
         return response()->json([
             'deliveryPoints' => $this->deliveryPointsFor(trim($oracleCustomerId)),
             'priceListCodes' => $this->priceListCodes(),
+            'agents' => $this->agentOptions(),
         ]);
     }
 
@@ -2072,6 +2081,29 @@ class OrderController extends Controller
                 return $known;   // Oracle unreachable — fall back to the known codes
             }
         });
+    }
+
+    /** Agent dropdown: Oracle AGENT rows whose CODE starts with D. */
+    private function agentOptions(): array
+    {
+        try {
+            return DB::connection('oracle')->table('AGENT')
+                ->where('CODE', 'like', 'D%')
+                ->orderBy('CODE')
+                ->select('CODE', 'SHORTDESCRIPTION')
+                ->get()
+                ->map(function ($row) {
+                    $r = array_change_key_case((array) $row, CASE_UPPER);
+                    return [
+                        'code' => trim((string) $r['CODE']),
+                        'name' => trim((string) ($r['SHORTDESCRIPTION'] ?? '')),
+                    ];
+                })
+                ->all();
+        } catch (\Throwable $e) {
+            Log::warning('orderOptions: agent lookup failed', ['error' => $e->getMessage()]);
+            return [];
+        }
     }
 
     /** Verify an Oracle BUSINESSPARTNER, enforce the caller's area, return (creating if needed) its local Customer. */
@@ -2217,7 +2249,7 @@ class OrderController extends Controller
     private function createOrderWithUniqueCode(array $attributes, int $maxAttempts = 5): Order
     {
         $areaCode = $attributes['_AreaCode'] ?? null;
-        $cartRef  = $attributes['_CartRef'] ?? null;
+        $cartRef = $attributes['_CartRef'] ?? null;
         unset($attributes['_AreaCode'], $attributes['_CartRef']);
         if ($areaCode && $areaCode !== 'NA' && $this->ordersHaveAreaCode()) {
             $attributes['AreaCode'] = strtoupper((string) $areaCode);

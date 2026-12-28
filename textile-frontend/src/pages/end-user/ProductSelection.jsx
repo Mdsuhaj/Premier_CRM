@@ -66,6 +66,7 @@ import { OPTION_TYPES, TAX_TEMPLATES, taxRemark, PAYMENT_METHODS, paymentRemark,
 import { getOrderOptions, saveOrderOptions, subscribeToOrderOptions } from "../../utils/endUserOrderOptions";
 import { BRAND } from "../../brand";
 import SuggestInput from "../../components/SuggestInput";
+import AgentSelect from "../../components/AgentSelect";
 
 const FONT = "'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 const PAGE_SIZE = 100; // rows fetched + rendered per page
@@ -296,13 +297,13 @@ export default function ProductSelection({ customerMode = false }) {
   const [nameTip, setNameTip] = useState(null); // { text, x, y }
   const showNameTip = (e, text) => {
     if (!text) return;
+    const z = e.currentTarget.currentCSSZoom || 1;
     const r = e.currentTarget.getBoundingClientRect();
-    const x = Math.min(Math.max(r.left + r.width / 2, 170), window.innerWidth - 170);
-    setNameTip({ text, x, y: r.bottom + 8 });
+    const x = Math.min(Math.max((r.left + r.width / 2) / z, 170), window.innerWidth / z - 170);
+    setNameTip({ text, x, y: r.bottom / z + 8 });
   };
   const hideNameTip = () => setNameTip(null);
 
-  // Hover card for Short No: all 8 sub-codes + item code of that exact row
   const showCodeTip = (e, p) => {
     if (!p) return;
     const sc = p.SubCodes || {};
@@ -311,12 +312,11 @@ export default function ProductSelection({ customerMode = false }) {
       return [k, sc[k] != null && String(sc[k]).trim() !== "" ? String(sc[k]).trim() : "—"];
     });
     rows.push(["ITEM CODE", p.ItemCode ? String(p.ItemCode).replace(/\s+/g, " ").trim() : "—"]);
+    const z = e.currentTarget.currentCSSZoom || 1;
     const r = e.currentTarget.getBoundingClientRect();
-    // card is up to ~450px wide and centred on x, so keep at least 240px from each side
-    // left edge of the card = left edge of the Short No cell (card drops straight down)
-    // wide horizontal card: starts at the Short No cell, but never goes off the screen
-    const x = Math.max(12, Math.min(r.left, window.innerWidth - 772));
-    setNameTip({ rows, x, y: r.bottom + 8 });
+    const x = Math.max(12, Math.min(r.left / z, window.innerWidth / z - 772));
+    const above = r.top / z > 130; // go below only if there is no room above
+    setNameTip({ rows, x, above, y: above ? r.top / z - 8 : r.bottom / z + 8 });
   };
 
   // The two Blouse split tables scroll separately (each has its own scrollbar).
@@ -349,6 +349,7 @@ export default function ProductSelection({ customerMode = false }) {
   // cart (drafts, Back to Catalog) and is sent with the order.
   const customerCode = orderOptions.customerCode || "";
   const [deliveryPoints, setDeliveryPoints] = useState([]);
+  const [agents, setAgents] = useState([]);
   const [priceOptions, setPriceOptions] = useState(DEFAULT_PRICE_OPTIONS);
   const [optionsLoaded, setOptionsLoaded] = useState(false);
 
@@ -456,6 +457,7 @@ export default function ProductSelection({ customerMode = false }) {
         if (cancelled) return;
         const dps = Array.isArray(res.data?.deliveryPoints) ? res.data.deliveryPoints : [];
         setDeliveryPoints(dps);
+        setAgents(Array.isArray(res.data?.agents) ? res.data.agents : []);
         if (Array.isArray(res.data?.priceListCodes) && res.data.priceListCodes.length) {
           setPriceOptions(res.data.priceListCodes);
         }
@@ -791,7 +793,14 @@ export default function ProductSelection({ customerMode = false }) {
     const cur = getOrderOptions(customerId);
     saveOrderOptions(customerId, { ...cur, types: { ...cur.types, [type]: { ...cur.types[type], ...patch } } });
   };
+
   const setDeliveryPointOpt = (dp) => saveOrderOptions(customerId, { ...getOrderOptions(customerId), deliveryPoint: dp });
+  const setAgentOpt = (code) => saveOrderOptions(customerId, {
+    ...getOrderOptions(customerId),
+    agentCode: code,
+    agentName: agents.find((a) => a.code === code)?.name || "",
+  });
+
   // ONE Payment method for the whole order: the chosen code is copied onto every garment type.
   const setPaymentAll = (code) => {
     const cur = getOrderOptions(customerId);
@@ -1375,7 +1384,7 @@ export default function ProductSelection({ customerMode = false }) {
 
             return (
               <div style={{ marginTop: 18, paddingTop: 16, borderTop: `1px solid ${themeG.border}`, overflowX: "auto" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(150px, 1fr))", gap: 12, alignItems: "start" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(150px, 1fr))", gap: 12, alignItems: "start" }}>
 
                   {/* 1. Tax */}
                   <div>
@@ -1395,6 +1404,12 @@ export default function ProductSelection({ customerMode = false }) {
                       <option value="">Select Payment</option>
                       {PAYMENT_METHODS.map((p) => <option key={p.code} value={p.code}>{`${p.code} - ${p.remark}`}</option>)}
                     </select>
+                  </div>
+
+                  {/* Agent (optional, one for the whole order) */}
+                  <div>
+                    <p style={S.infoLabel}>Agent</p>
+                    <AgentSelect value={orderOptions.agentCode} agents={agents} onChange={setAgentOpt} style={sel} themeG={themeG} />
                   </div>
 
                   {/* 3. CD Flag */}
@@ -1629,7 +1644,7 @@ export default function ProductSelection({ customerMode = false }) {
           <div
             style={{
               ...S.nameTip, left: nameTip.x, top: nameTip.y,
-              ...(nameTip.rows ? { transform: "none", textAlign: "left", width: 760, maxWidth: "calc(100vw - 24px)", fontWeight: 500 } : {}),
+              ...(nameTip.rows ? { transform: nameTip.above ? "translateY(-100%)" : "none", textAlign: "left", width: 760, maxWidth: "calc(100vw - 24px)", fontWeight: 500 } : {}),
             }}
           >
             {nameTip.rows ? (

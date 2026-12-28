@@ -3,7 +3,7 @@
 // Maker (field officer) dashboard. All figures come from /api/dashboard
 // and /api/complaints, which the backend already scopes to this user's
 // assigned Taluk(s) — so no extra filtering needed here.
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import EndUserLayout from "../components/EndUserLayout";
 import { useTheme } from "../ThemeContext";
@@ -42,16 +42,15 @@ export default function EndUserDashboard() {
     rejected_orders: null,
     total_products: null
   });
-  const [recentOrders, setRecentOrders] = useState([]);
+  const [recentEnquiries, setRecentEnquiries] = useState([]);
+  const [openKey, setOpenKey] = useState(null);
   const [openComplaints, setOpenComplaints] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   const statVal = (key) => (loading ? null : (stats[key] ?? 0));
   const openComplaintsVal = loading ? null : (openComplaints ?? 0);
-  // Limit to 5 most recent orders — full list lives on My Orders (see
-  // "Show More" link next to the table title below).
-  const recentOrdersVal = loading ? [] : recentOrders.slice(0, 5);
+
 
   useEffect(() => {
     const role = localStorage.getItem("role");
@@ -67,7 +66,7 @@ export default function EndUserDashboard() {
           API.get("/complaints"),
         ]);
         setStats(dashRes.data.stats || {});
-        setRecentOrders(dashRes.data.recent_orders || []);
+        setRecentEnquiries(dashRes.data.recent_enquiries || []);
         const open = (complaintsRes.data || []).filter((c) => c.Status !== "Resolved").length;
         setOpenComplaints(open);
       } catch (err) {
@@ -181,7 +180,7 @@ export default function EndUserDashboard() {
   return (
     <EndUserLayout>
       <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-{/* 
+      {/* 
       <div style={S.topBar}>
         <div>
           <h1 style={S.heading}>Welcome, {user.name || "Maker"}</h1>
@@ -236,8 +235,6 @@ export default function EndUserDashboard() {
 
       </div>
 
-      
-
       <div style={S.tableBox}>
         <div style={S.tableHeaderRow}>
           <h3 style={S.tableTitle}>Recent Orders in Your Area</h3>
@@ -250,7 +247,7 @@ export default function EndUserDashboard() {
         </div>
         {loading ? (
           <p style={S.emptyNote}>Loading…</p>
-        ) : recentOrdersVal.length === 0 ? (
+        ) : recentEnquiries.length === 0 ? (
           <p style={S.emptyNote}>No orders yet in your area.</p>
         ) : (
           <div style={S.tableScroll}>
@@ -261,23 +258,68 @@ export default function EndUserDashboard() {
                   <th style={S.th}>Enquiry No</th>
                   <th style={S.th}>Enquiry Date</th>
                   <th style={S.th}>Customer</th>
-                  <th style={S.th}>Product</th>
-                  <th style={S.th}>Quantity</th>
-                  <th style={S.th}>Status</th>
                 </tr>
               </thead>
               <tbody>
-                {recentOrdersVal.map((o, idx) => (
-                  <tr key={o.id}>
-                    <td style={S.tdSno}>{idx + 1}</td>
-                    <td style={S.td}>{o.id}</td>
-                    <td style={S.td}>{o.date ? String(o.date).substring(0, 10) : "—"}</td>
-                    <td style={S.td}>{o.customer}</td>
-                    <td style={S.td}>{o.product}</td>
-                    <td style={S.td}>{o.quantity ?? "—"}</td>
-                    <td style={S.td}><Badge text={o.status} /></td>
-                  </tr>
-                ))}
+                {recentEnquiries.map((g, idx) => {
+                  const open = openKey === g.key;
+                  return (
+                    <Fragment key={g.key}>
+                      <tr onClick={() => setOpenKey(open ? null : g.key)} style={{ cursor: "pointer" }}>
+                        <td style={S.tdSno}>
+                          <span style={{ display: "inline-grid", gridTemplateColumns: "24px 34px", columnGap: 8, alignItems: "center" }}>
+                            <span style={{ textAlign: "right" }}>{idx + 1}</span>
+                            <span>
+                              {g.lines.length > 1 && (
+                                <span style={{ display: "block", background: "#5B9BD5", color: "#fff", borderRadius: 12, padding: "2px 0", fontSize: 11, fontWeight: 700, textAlign: "center" }}>
+                                  {g.lines.length}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                        </td>
+                        <td style={S.td}>
+                          <button
+                            type="button"
+                            aria-expanded={open}
+                            style={{ background: "transparent", border: "none", cursor: "pointer", color: themeG.accent, fontWeight: 700, fontSize: 13.5, fontFamily: FONT }}
+                          >
+                            {open ? "▾" : "▸"} {g.enquiry_no}
+                          </button>
+                        </td>
+                        <td style={S.td}>{g.date ? String(g.date).substring(0, 10) : "—"}</td>
+                        <td style={S.td}>{g.customer}</td>
+                      </tr>
+                      {open && (
+                        <tr>
+                          <td colSpan={4} style={{ padding: 12, borderBottom: `1px solid ${themeG.border}` }}>
+                            <table style={{ ...S.table, minWidth: 0 }}>
+                              <thead>
+                                <tr>
+                                  {["S.No", "Shade No", "Sub Type", "Product", "Qty", "Status"].map((h) => (
+                                    <th key={h} style={{ ...S.th, position: "static" }}>{h}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {g.lines.map((l, i) => (
+                                  <tr key={l.id}>
+                                    <td style={S.td}>{i + 1}</td>
+                                    <td style={S.td}>{l.shade || "—"}</td>
+                                    <td style={S.td}>{l.sub_type || "—"}</td>
+                                    <td style={S.td}>{l.product}</td>
+                                    <td style={S.td}>{l.quantity ?? "—"}</td>
+                                    <td style={S.td}><Badge text={l.status} /></td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>

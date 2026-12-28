@@ -91,6 +91,34 @@ class DashboardController extends Controller
                 'delivery_date' => $o->DeliveryDate,
             ]);
 
+        // One entry per enquiry: 103-0007-33 and 103-0007-32 both belong to 103-0007.
+        $recentEnquiries = (clone $orderQ)
+            ->orderBy('CreatedAt', 'desc')
+            ->limit(1000)
+            ->get()
+            ->groupBy(fn($o) => preg_replace('/^([A-Za-z0-9]+-\d+)-\d+$/', '$1', (string) $o->Code))
+            ->take(5)
+            ->map(function ($group, $enquiryNo) {
+                $lines = $group->sortBy('Code', SORT_NATURAL)->values();
+                $first = $lines->first();
+
+                return [
+                    'key' => (string) $enquiryNo,
+                    'enquiry_no' => (string) $enquiryNo,
+                    'date' => $first->CreatedAt,
+                    'customer' => $first->customer->Name ?? '—',
+                    'lines' => $lines->map(fn($o) => [
+                        'id' => $o->Code,
+                        'shade' => data_get($o->OrderDetails, 'ShadeNo') ?: ($o->product->ShadeNo ?? null),
+                        'sub_type' => $o->SubType,
+                        'product' => $o->product->Name ?? '—',
+                        'quantity' => $o->Quantity,
+                        'status' => $o->Status,
+                    ])->values(),
+                ];
+            })
+            ->values();
+
         return response()->json([
             'stats' => [
                 'total_customers' => $totalCustomers,
@@ -103,6 +131,7 @@ class DashboardController extends Controller
                 'rejected_orders' => $rejectedOrders,
             ],
             'recent_orders' => $recentOrders,
+            'recent_enquiries' => $recentEnquiries,
         ]);
     }
 

@@ -428,6 +428,7 @@ export default function Batches() {
             priceListCode: c.priceListCode || "",
             taxTemplate: c.taxTemplate ? String(c.taxTemplate) : "",
             paymentMethod: c.paymentMethod ? String(c.paymentMethod) : "",
+            agentCode: c.agentCode ? String(c.agentCode) : "",
             erpStatus: c.erpStatus || "not_transferred",
             decidedAt: c.decidedAt || null,
             erpTransferredAt: c.erpTransferredAt || null,
@@ -1134,10 +1135,10 @@ export default function Batches() {
   // const showCasesColumn = false;                // hidden on every tab
   const showCasesColumn = activeCat !== "blouse";  // hidden on Blouse only
   // +1 for the "Available Cases" column (Checker customer view, and Product view for both roles).
-  const customerColCount = (isSystemAdminRole ? 19 : 19) + (showCatColumn ? 1 : 0) - (showCasesColumn ? 0 : 1);
-  const productColCount = (showSelection ? 1 : 0) + 1 + 1 + 4 + 1 + (showCatColumn ? 1 : 0) + 5 + 6 + 1 + (isSystemAdminRole ? 3 : 0) - (showCasesColumn ? 0 : 1);
-  const customerFooterSpan = (showCatColumn ? 6 : 5) + 6;
-  const productFooterSpan = (showCatColumn ? 6 : 5) + (showSelection ? 1 : 0) + 6;
+  const customerColCount = (isSystemAdminRole ? 20 : 20) + (showCatColumn ? 1 : 0) - (showCasesColumn ? 0 : 1);
+  const productColCount = (showSelection ? 1 : 0) + 1 + 1 + 4 + 1 + (showCatColumn ? 1 : 0) + 6 + 6 + 1 + (isSystemAdminRole ? 3 : 0) - (showCasesColumn ? 0 : 1);
+  const customerFooterSpan = (showCatColumn ? 6 : 5) + 7;
+  const productFooterSpan = (showCatColumn ? 6 : 5) + (showSelection ? 1 : 0) + 7;
 
   // ---- Save / Reset / Draft / Export --------------------------------------
   const handleSaveAll = async () => {
@@ -1658,6 +1659,7 @@ export default function Batches() {
                     <col style={{ width: 130 }} />
                     <col style={{ width: 90 }} />
                     <col style={{ width: 90 }} />
+                    <col style={{ width: 90 }} />
                     <col style={{ width: 190 }} />
                     <col style={{ width: 90 }} />
                     {showCatColumn && <col style={{ width: 110 }} />}
@@ -1686,6 +1688,7 @@ export default function Batches() {
                       <th style={{ textAlign: "center" }}>Product Name</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Tax</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Payment</th>
+                      <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Agent</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>CD Flag</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Price</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Delivery Point</th>
@@ -1744,6 +1747,7 @@ export default function Batches() {
                                 {truncateWords(g.productName)}
                               </HoverCard>
                             </td>
+                            <td className="text-slate mr-text-center">—</td>
                             <td className="text-slate mr-text-center">—</td>
                             <td className="text-slate mr-text-center">—</td>
                             <td className="text-slate mr-text-center">—</td>
@@ -1816,6 +1820,7 @@ export default function Batches() {
                               <td></td>
                               <td>Tax</td>
                               <td>Payment</td>
+                              <td>Agent</td>
                               <td>CD Flag</td>
                               <td>Price</td>
                               <td>Delivery Point</td>
@@ -1900,6 +1905,7 @@ export default function Batches() {
                       {showCatColumn && <th style={{ textAlign: "center" }}>Category</th>}
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Tax</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Payment</th>
+                      <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Agent</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>CD Flag</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Price</th>
                       <th style={{ textAlign: "center", whiteSpace: "nowrap" }}>Delivery Point</th>
@@ -2226,6 +2232,9 @@ function AllocationRow({
         </td>
         <td className="mr-text-center mr-whitespace-nowrap">
           <span className="mr-text-xs text-slate" title={paymentRemark(r.paymentMethod)}>{r.paymentMethod || "—"}</span>
+        </td>
+        <td className="mr-text-center mr-whitespace-nowrap">
+          <span className="mr-text-xs text-slate">{r.agentCode || "—"}</span>
         </td>
         <td className="mr-text-center mr-whitespace-nowrap">
           <span className="mr-text-xs" style={{ color: cdShown === "Yes" ? "#1C7A4B" : "#6B7785", fontWeight: 600 }}>{cdShown}</span>

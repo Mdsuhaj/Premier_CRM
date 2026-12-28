@@ -271,6 +271,7 @@ export default function CartCheckout() {
           cartRef,
           areaCode,
           deliveryPoint,
+          agentCode: orderOptions.agentCode || undefined,
           customerCode: orderOptions.customerCode || undefined,
           items: cart.map((l) => ({
             oracleProduct: {
@@ -317,6 +318,7 @@ export default function CartCheckout() {
             areaCode,
             ...io,
             deliveryPoint,
+            agentCode: orderOptions.agentCode || undefined,
             piecesOfLength: l.piecesOfLength || undefined,
             uom: l.uom || undefined,
             remarks: l.remarks || undefined,
@@ -434,6 +436,7 @@ export default function CartCheckout() {
                     <th style={S.th}>Product Name</th>
                     <th style={S.th}>Tax</th>
                     <th style={S.th}>Payment</th>
+                    <th style={S.th}>Agent</th>
                     <th style={S.th}>CD Flag</th>
                     <th style={S.th}>Price</th>
                     <th style={S.th}>Delivery Point</th>
@@ -458,6 +461,7 @@ export default function CartCheckout() {
                         <td style={S.tdWrap}>{p.Name || dummyDescription(p, i)}</td>
                         <td style={S.td} title={taxRemark(o.taxTemplate)}>{o.taxTemplate || "—"}</td>
                         <td style={S.td} title={paymentRemark(o.paymentMethod)}>{o.paymentMethod || "—"}</td>
+                        <td style={S.td}>{[orderOptions.agentCode, orderOptions.agentName].filter(Boolean).join(" - ") || "—"}</td>
                         <td style={S.td}>{o.cdFlag || "No"}</td>
                         <td style={S.td}>{o.priceListCode || "DOMESTIC"}</td>
                         <td style={S.tdWrap}>{orderOptions.deliveryPoint || "-"}</td>

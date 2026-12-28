@@ -27,6 +27,8 @@ export function getOrderOptions(customerId) {
   return {
     deliveryPoint: saved.deliveryPoint || "",
     customerCode: saved.customerCode || "",
+    agentCode: saved.agentCode || "",
+    agentName: saved.agentName || "",
     types: Object.fromEntries(
       OPTION_TYPES.map((t) => [t, { ...blankTypeOptions(), ...(saved.types?.[t] || {}) }])
     ),

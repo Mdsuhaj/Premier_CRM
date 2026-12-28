@@ -146,6 +146,7 @@ class AllocationController extends Controller
             'priceListCode' => $price !== '' ? $price : ($allocation->CrmPriceListCode ?? null),
             'deliveryPoint' => $dp !== '' ? $dp : null,
             'paymentMethod' => $pay !== '' ? $pay : null,
+            'agentCode' => $d['AgentCode'] ?? null,
         ];
     }
 
@@ -747,6 +748,7 @@ class AllocationController extends Controller
                     'priceListCode' => $opts['priceListCode'],
                     'taxTemplate' => $opts['taxTemplate'],
                     'paymentMethod' => $opts['paymentMethod'],
+                    'agentCode' => $opts['agentCode'],
                     'inquiryDate' => $order->CreatedAt ? substr($order->CreatedAt, 0, 10) : null,
                     'orderNo' => $order->Code,
                     'officerName' => $order->CreatedBy ? ($officers->get($order->CreatedBy) ?? null) : null,
